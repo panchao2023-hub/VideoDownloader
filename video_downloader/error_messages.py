@@ -64,3 +64,27 @@ def browser_cookie_read_guidance(
         "完全退出浏览器（包括后台驻留进程）后再试。若仍然失败，请换用 Edge、"
         "Chrome 或 Firefox 中的另一个浏览器。"
     )
+
+
+def is_transient_download_error(message: str) -> bool:
+    """Return whether retrying later is likely to succeed without user action."""
+
+    normalized = message.casefold()
+    return any(
+        marker in normalized
+        for marker in (
+            "http error 429",
+            "too many requests",
+            "http error 500",
+            "http error 502",
+            "http error 503",
+            "http error 504",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection refused",
+            "remote end closed connection",
+            "temporary failure",
+            "network is unreachable",
+        )
+    )

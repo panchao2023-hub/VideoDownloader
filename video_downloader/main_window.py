@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+import sys
 import time
 
 from PySide6.QtCore import QSettings, QStandardPaths, Qt, QTimer, QUrl
@@ -16,6 +18,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -36,32 +39,63 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .models import AnalysisRequest, DownloadOptions, MediaInfo, OptionValidationError
-from .app_paths import asset_path
+from .app_paths import (
+    asset_path,
+    history_database_path,
+    queue_state_path,
+)
+from . import __version__
+from .app_updater import (
+    AppUpdater,
+    AppUpdateResult,
+    launch_portable_update,
+)
+from .dialogs import BatchAddDialog, HistoryDialog, QueueDialog, SettingsDialog
 from .douyin_auth import DouyinSession, WEBENGINE_AVAILABLE, is_douyin_url
 from .error_messages import (
     browser_cookie_read_failed,
     browser_cookie_read_guidance,
     fresh_cookie_guidance,
     needs_fresh_browser_cookies,
+    is_transient_download_error,
 )
+from .history import HistoryStore
+from .models import AnalysisRequest, DownloadOptions, MediaInfo, OptionValidationError
 from .parsers import ProgressUpdate
 from .runner import YtDlpRunner
 from .toolchain import Toolchain, discover_toolchain
+from .task_queue import DownloadQueue
 from .updater import UpdateResult, YtDlpUpdater
 
 
+_USE_SELECTED_COOKIE = object()
+
+
 class MainWindow(QMainWindow):
-    def __init__(self, settings: QSettings | None = None) -> None:
+    def __init__(
+        self,
+        settings: QSettings | None = None,
+        *,
+        queue_path: Path | None = None,
+        history_path: Path | None = None,
+    ) -> None:
         super().__init__()
         self.setWindowTitle("视频下载器")
         self.resize(1200, 820)
         self.setMinimumSize(1020, 700)
 
+        external_settings = settings is not None
         self.settings = settings or QSettings("LocalVideoTools", "视频下载器")
+        if external_settings and self.settings.fileName():
+            test_data_root = Path(self.settings.fileName()).resolve().parent
+            queue_path = queue_path or test_data_root / "queue.json"
+            history_path = history_path or test_data_root / "history.sqlite3"
+        self.download_queue = DownloadQueue(queue_path or queue_state_path(), self)
+        self.history_store = HistoryStore(history_path or history_database_path())
         self.toolchain: Toolchain = discover_toolchain()
         self.runner = YtDlpRunner(self.toolchain, self)
         self.ytdlp_updater = YtDlpUpdater(self)
+        self.app_updater = AppUpdater(__version__, self)
         self._operation: str | None = None
         self._last_output_files: list[Path] = []
         self._active_output_dir: Path | None = None
@@ -69,9 +103,15 @@ class MainWindow(QMainWindow):
         self._douyin_session: DouyinSession | None = None
         self._download_warning: str | None = None
         self._update_was_manual = False
+        self._app_update_was_manual = False
+        self._app_update_download_active = False
         self._pending_toolchain_refresh = False
         self._analyzed_url = ""
         self._analyzed_playlist_count: int | None = None
+        self._active_queue_task_id: str | None = None
+        self._active_download_options: DownloadOptions | None = None
+        self._active_download_title = ""
+        self._automatic_retries = 2
 
         self._build_ui()
         self._connect_signals()
@@ -82,6 +122,7 @@ class MainWindow(QMainWindow):
         self._cookie_source_changed()
         self._playlist_mode_changed()
         QTimer.singleShot(2000, self._auto_check_ytdlp_update)
+        QTimer.singleShot(3500, self._auto_check_app_update)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -150,9 +191,28 @@ class MainWindow(QMainWindow):
         self.auto_update_action = self.update_menu.addAction("自动安装 yt-dlp 更新")
         self.auto_update_action.setCheckable(True)
         self.check_update_action = self.update_menu.addAction("立即检查更新")
+        self.update_menu.addSeparator()
+        self.auto_update_app_action = self.update_menu.addAction("自动检查软件更新")
+        self.auto_update_app_action.setCheckable(True)
+        self.check_app_update_action = self.update_menu.addAction("检查软件新版本")
         self.update_menu_button.setMenu(self.update_menu)
         self.update_menu_button.setToolTip("管理 yt-dlp 自动更新")
         badge_layout.addWidget(self.update_menu_button)
+        self.queue_button = QToolButton()
+        self.queue_button.setObjectName("headerActionButton")
+        self.queue_button.setText("队列")
+        self.queue_button.setToolTip("查看批量下载任务")
+        badge_layout.addWidget(self.queue_button)
+        self.history_button = QToolButton()
+        self.history_button.setObjectName("headerActionButton")
+        self.history_button.setText("历史")
+        self.history_button.setToolTip("查看下载历史")
+        badge_layout.addWidget(self.history_button)
+        self.settings_button = QToolButton()
+        self.settings_button.setObjectName("headerActionButton")
+        self.settings_button.setText("设置")
+        self.settings_button.setToolTip("管理默认参数与更新策略")
+        badge_layout.addWidget(self.settings_button)
         environment_layout.addLayout(badge_layout)
         header_layout.addLayout(environment_layout)
         root.addWidget(header)
@@ -511,7 +571,16 @@ class MainWindow(QMainWindow):
         save_row.addWidget(self.output_edit, 1)
         save_row.addWidget(self.browse_button)
         action_layout.addLayout(save_row)
-        self.download_button = QPushButton("开始下载")
+        queue_action_row = QHBoxLayout()
+        queue_action_row.setSpacing(8)
+        self.enqueue_button = QPushButton("加入队列")
+        self.enqueue_button.setObjectName("secondaryButton")
+        self.batch_add_button = QPushButton("批量添加")
+        self.batch_add_button.setObjectName("secondaryButton")
+        queue_action_row.addWidget(self.enqueue_button, 1)
+        queue_action_row.addWidget(self.batch_add_button, 1)
+        action_layout.addLayout(queue_action_row)
+        self.download_button = QPushButton("立即下载")
         self.download_button.setObjectName("primaryButton")
         self.download_button.setMinimumHeight(46)
         action_layout.addWidget(self.download_button)
@@ -569,6 +638,11 @@ class MainWindow(QMainWindow):
         self.paste_button.clicked.connect(self._paste_url)
         self.analyze_button.clicked.connect(self._analyze)
         self.download_button.clicked.connect(self._download)
+        self.enqueue_button.clicked.connect(self._enqueue_current)
+        self.batch_add_button.clicked.connect(self._show_batch_add_dialog)
+        self.queue_button.clicked.connect(self._show_queue_dialog)
+        self.history_button.clicked.connect(self._show_history_dialog)
+        self.settings_button.clicked.connect(self._show_settings_dialog)
         self.cancel_button.clicked.connect(self.runner.cancel)
         self.browse_button.clicked.connect(self._choose_output_dir)
         self.open_folder_button.clicked.connect(self._open_output_dir)
@@ -583,6 +657,10 @@ class MainWindow(QMainWindow):
         self.check_update_action.triggered.connect(
             lambda: self._check_ytdlp_update(manual=True)
         )
+        self.auto_update_app_action.toggled.connect(self._auto_app_update_toggled)
+        self.check_app_update_action.triggered.connect(
+            lambda: self._check_app_update(manual=True)
+        )
 
         self.runner.busy_changed.connect(self._set_busy)
         self.runner.log_line.connect(self._append_log)
@@ -592,11 +670,19 @@ class MainWindow(QMainWindow):
         self.runner.postprocessing.connect(self._postprocessing)
         self.runner.output_file.connect(self._output_file)
         self.runner.download_warning.connect(self._handle_download_warning)
+        self.runner.download_skipped.connect(self._download_skipped)
         self.runner.download_succeeded.connect(self._download_succeeded)
         self.runner.download_failed.connect(self._download_failed)
         self.runner.cancelled.connect(self._cancelled)
         self.ytdlp_updater.started.connect(self._update_started)
         self.ytdlp_updater.finished.connect(self._update_finished)
+        self.app_updater.check_started.connect(self._app_update_started)
+        self.app_updater.check_finished.connect(self._app_update_finished)
+        self.app_updater.download_started.connect(self._app_download_started)
+        self.app_updater.download_progress.connect(self._app_download_progress)
+        self.app_updater.download_finished.connect(self._app_download_finished)
+        self.download_queue.changed.connect(self._update_queue_badge)
+        self._update_queue_badge()
 
     def _install_shortcuts(self) -> None:
         shortcuts = (
@@ -637,12 +723,21 @@ class MainWindow(QMainWindow):
         self.prevent_duplicates_checkbox.setChecked(
             self.settings.value("prevent_duplicates", True, type=bool)
         )
+        self._automatic_retries = max(
+            0,
+            min(3, self.settings.value("automatic_retries", 2, type=int)),
+        )
         self._configure_playlist_range(None)
         self.auto_update_action.blockSignals(True)
         self.auto_update_action.setChecked(
             self.settings.value("auto_update_ytdlp", True, type=bool)
         )
         self.auto_update_action.blockSignals(False)
+        self.auto_update_app_action.blockSignals(True)
+        self.auto_update_app_action.setChecked(
+            self.settings.value("auto_update_app", True, type=bool)
+        )
+        self.auto_update_app_action.blockSignals(False)
 
     def _save_settings(self) -> None:
         self.settings.setValue("output_dir", self.output_edit.text().strip())
@@ -658,6 +753,10 @@ class MainWindow(QMainWindow):
             "prevent_duplicates", self.prevent_duplicates_checkbox.isChecked()
         )
         self.settings.setValue("auto_update_ytdlp", self.auto_update_action.isChecked())
+        self.settings.setValue(
+            "auto_update_app", self.auto_update_app_action.isChecked()
+        )
+        self.settings.setValue("automatic_retries", self._automatic_retries)
 
     @staticmethod
     def _restore_combo_value(combo: QComboBox, value: object) -> None:
@@ -750,11 +849,21 @@ class MainWindow(QMainWindow):
         value = self.cookie_combo.currentData()
         return str(value) if value else None
 
-    def _prepare_cookie_source(self, url: str) -> tuple[str | None, Path | None]:
+    def _prepare_cookie_source(
+        self,
+        url: str,
+        source_override: object = _USE_SELECTED_COOKIE,
+    ) -> tuple[str | None, Path | None]:
         self._cleanup_active_cookie_file()
-        source = self._selected_cookie_source()
+        source = (
+            self._selected_cookie_source()
+            if source_override is _USE_SELECTED_COOKIE
+            else source_override
+        )
+        if source not in {None, "builtin", "chrome", "edge", "firefox"}:
+            raise OptionValidationError("队列任务的 Cookie 来源无效。")
         if source != "builtin":
-            return self._selected_cookie(), None
+            return str(source) if source else None, None
         if not is_douyin_url(url):
             return None, None
 
@@ -799,52 +908,250 @@ class MainWindow(QMainWindow):
 
     def _download(self) -> None:
         try:
-            output_dir = self._current_output_dir(create=True)
             clean_url = AnalysisRequest(url=self.url_edit.text()).validated().url
+            base_options = self._collect_download_options(clean_url)
             cookie_browser, cookie_file = self._prepare_cookie_source(clean_url)
-            options = DownloadOptions(
-                url=clean_url,
-                output_dir=output_dir,
-                media_kind=str(self.media_kind_combo.currentData()),
-                quality_height=self.quality_combo.currentData(),
-                output_format=str(self.output_format_combo.currentData()),
-                subtitle_mode=str(self.subtitle_combo.currentData()),
-                subtitle_languages=str(self.language_combo.currentData()),
+            options = replace(
+                base_options,
                 cookie_browser=cookie_browser,
                 cookie_file=cookie_file,
-                playlist=self.playlist_checkbox.isChecked(),
-                concurrent_fragments=self.fragment_spin.value(),
-                filename_rule=str(self.filename_combo.currentData()),
-                embed_thumbnail=self.embed_media_info_checkbox.isChecked(),
-                embed_metadata=self.embed_media_info_checkbox.isChecked(),
-                rate_limit_mbps=self.rate_limit_combo.currentData(),
-                prevent_duplicates=self.prevent_duplicates_checkbox.isChecked(),
-                playlist_start=self.playlist_start_spin.value(),
-                playlist_end=(
-                    self.playlist_end_spin.value()
-                    if self.playlist_end_spin.value() > 0
-                    else None
-                ),
             ).validated()
-            if not self.toolchain.media_tools_ready:
-                raise OptionValidationError(
-                    "未找到位于同一目录的 FFmpeg 和 ffprobe，暂时无法可靠地合并或转换音视频。"
-                )
-
-            self._save_settings()
-            self._operation = "download"
-            self._active_output_dir = options.output_dir
-            self._download_warning = None
-            self._last_output_files.clear()
-            self.log_output.clear()
-            self._append_log(f"保存目录：{options.output_dir}")
-            self.progress_bar.setRange(0, 0)
-            self.progress_bar.setFormat("正在启动……")
-            self.task_status.setText(f"正在启动下载　|　保存到：{options.output_dir}")
-            self.runner.download(options)
+            self._start_download(
+                options,
+                title=self._title_for_url(clean_url),
+                queue_task_id=None,
+            )
         except (OSError, OptionValidationError, RuntimeError) as exc:
             self._cleanup_active_cookie_file()
             self._show_warning(str(exc))
+
+    def _collect_download_options(self, url: str) -> DownloadOptions:
+        return DownloadOptions(
+            url=url,
+            output_dir=self._current_output_dir(create=True),
+            media_kind=str(self.media_kind_combo.currentData()),
+            quality_height=self.quality_combo.currentData(),
+            output_format=str(self.output_format_combo.currentData()),
+            subtitle_mode=str(self.subtitle_combo.currentData()),
+            subtitle_languages=str(self.language_combo.currentData()),
+            playlist=self.playlist_checkbox.isChecked(),
+            concurrent_fragments=self.fragment_spin.value(),
+            filename_rule=str(self.filename_combo.currentData()),
+            embed_thumbnail=self.embed_media_info_checkbox.isChecked(),
+            embed_metadata=self.embed_media_info_checkbox.isChecked(),
+            rate_limit_mbps=self.rate_limit_combo.currentData(),
+            prevent_duplicates=self.prevent_duplicates_checkbox.isChecked(),
+            playlist_start=self.playlist_start_spin.value(),
+            playlist_end=(
+                self.playlist_end_spin.value()
+                if self.playlist_end_spin.value() > 0
+                else None
+            ),
+        ).validated()
+
+    def _start_download(
+        self,
+        options: DownloadOptions,
+        *,
+        title: str,
+        queue_task_id: str | None,
+    ) -> None:
+        if not self.toolchain.media_tools_ready:
+            raise OptionValidationError(
+                "未找到位于同一目录的 FFmpeg 和 ffprobe，暂时无法可靠地合并或转换音视频。"
+            )
+        self._save_settings()
+        self._operation = "download"
+        self._active_output_dir = options.output_dir
+        self._active_download_options = options
+        self._active_download_title = title.strip() or options.url
+        self._active_queue_task_id = queue_task_id
+        self._download_warning = None
+        self._last_output_files.clear()
+        self.log_output.clear()
+        self._append_log(f"保存目录：{options.output_dir}")
+        if queue_task_id:
+            self._append_log(f"队列任务：{self._active_download_title}")
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setFormat("正在启动……")
+        self.task_status.setText(f"正在启动下载　|　保存到：{options.output_dir}")
+        self.runner.download(options)
+
+    def _enqueue_current(self) -> None:
+        try:
+            clean_url = AnalysisRequest(url=self.url_edit.text()).validated().url
+            options = self._collect_download_options(clean_url)
+            self.download_queue.add(
+                options,
+                cookie_source=self._selected_cookie_source(),
+                title=self._title_for_url(clean_url),
+            )
+        except (OSError, OptionValidationError) as exc:
+            self._show_warning(str(exc))
+            return
+        self.task_status.setText("任务已加入队列")
+        self._start_next_queue()
+
+    def _show_batch_add_dialog(self) -> None:
+        dialog = BatchAddDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        added = 0
+        errors: list[str] = []
+        for raw_url in dialog.urls():
+            try:
+                clean_url = AnalysisRequest(url=raw_url).validated().url
+                options = self._collect_download_options(clean_url)
+                self.download_queue.add(
+                    options,
+                    cookie_source=self._selected_cookie_source(),
+                    title=clean_url,
+                )
+                added += 1
+            except (OSError, OptionValidationError) as exc:
+                errors.append(f"{raw_url}：{exc}")
+        if errors:
+            preview = "\n".join(errors[:5])
+            if len(errors) > 5:
+                preview += f"\n另有 {len(errors) - 5} 个无效链接"
+            self._show_warning(f"部分链接未加入队列：\n{preview}")
+        if added:
+            self.task_status.setText(f"已加入 {added} 个队列任务")
+            self._start_next_queue()
+
+    def _show_queue_dialog(self) -> None:
+        dialog = QueueDialog(self.download_queue, self)
+        dialog.batch_requested.connect(self._show_batch_add_dialog)
+        dialog.start_requested.connect(self._start_next_queue)
+        dialog.cancel_requested.connect(self._cancel_queue_task)
+        dialog.exec()
+
+    def _show_history_dialog(self) -> None:
+        dialog = HistoryDialog(self.history_store, self)
+        dialog.redownload_requested.connect(self._load_history_url)
+        dialog.exec()
+
+    def _show_settings_dialog(self) -> None:
+        dialog = SettingsDialog(
+            output_dir=self.output_edit.text().strip(),
+            fragments=self.fragment_spin.value(),
+            automatic_retries=self._automatic_retries,
+            filename_rule=str(self.filename_combo.currentData()),
+            rate_limit_mbps=self.rate_limit_combo.currentData(),
+            embed_media_info=self.embed_media_info_checkbox.isChecked(),
+            prevent_duplicates=self.prevent_duplicates_checkbox.isChecked(),
+            auto_update_ytdlp=self.auto_update_action.isChecked(),
+            auto_update_app=self.auto_update_app_action.isChecked(),
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        output_dir = str(values["output_dir"] or "").strip()
+        if not output_dir:
+            self._show_warning("默认保存目录不能为空。")
+            return
+        self.output_edit.setText(output_dir)
+        self.output_edit.setToolTip(output_dir)
+        self.fragment_spin.setValue(int(values["fragments"]))
+        self._automatic_retries = int(values["automatic_retries"])
+        self._restore_combo_value(self.filename_combo, values["filename_rule"])
+        self._restore_combo_value(self.rate_limit_combo, values["rate_limit_mbps"])
+        self.embed_media_info_checkbox.setChecked(bool(values["embed_media_info"]))
+        self.prevent_duplicates_checkbox.setChecked(bool(values["prevent_duplicates"]))
+        self.auto_update_action.setChecked(bool(values["auto_update_ytdlp"]))
+        self.auto_update_app_action.setChecked(bool(values["auto_update_app"]))
+        self._save_settings()
+        self.statusBar().showMessage("设置已保存", 3000)
+
+    def _load_history_url(self, url: str) -> None:
+        self.url_edit.setText(url)
+        self.url_edit.setFocus()
+        self.task_status.setText("历史链接已填入；确认设置后可分析或重新下载")
+
+    def _cancel_queue_task(self, task_id: str) -> None:
+        if self._active_queue_task_id == task_id and self.runner.busy:
+            self.runner.cancel()
+        else:
+            self.download_queue.mark_cancelled(task_id)
+
+    def _start_next_queue(self) -> None:
+        if (
+            self.runner.busy
+            or self._active_queue_task_id
+            or self._app_update_download_active
+        ):
+            return
+        task = self.download_queue.next_pending()
+        if not task:
+            return
+        try:
+            cookie_browser, cookie_file = self._prepare_cookie_source(
+                task.options.url,
+                task.cookie_source,
+            )
+            options = replace(
+                task.options,
+                cookie_browser=cookie_browser,
+                cookie_file=cookie_file,
+            ).validated()
+            if not self.download_queue.mark_running(task.id):
+                self._cleanup_active_cookie_file()
+                return
+            self._start_download(options, title=task.title, queue_task_id=task.id)
+        except (OSError, OptionValidationError, RuntimeError) as exc:
+            message = str(exc)
+            self.download_queue.mark_failed(task.id, message)
+            self._record_history(
+                task.options,
+                title=task.title,
+                status="failed",
+                error=message,
+            )
+            self._cleanup_active_cookie_file()
+            self.task_status.setText("队列任务无法启动，已继续下一个任务")
+            QTimer.singleShot(0, self._start_next_queue)
+
+    def _update_queue_badge(self) -> None:
+        pending = self.download_queue.pending_count
+        self.queue_button.setText(f"队列 {pending}" if pending else "队列")
+        self.queue_button.setToolTip(
+            f"还有 {pending} 个任务未结束" if pending else "查看批量下载任务"
+        )
+
+    def _title_for_url(self, url: str) -> str:
+        if url == self._analyzed_url:
+            title = self.media_title.text().strip()
+            if title and title not in {"正在分析视频……", "还没有读取视频信息"}:
+                return title
+        return url
+
+    def _record_history(
+        self,
+        options: DownloadOptions,
+        *,
+        title: str,
+        status: str,
+        output_files: tuple[str, ...] = (),
+        error: str = "",
+    ) -> None:
+        try:
+            self.history_store.add(
+                url=options.url,
+                title=title,
+                status=status,
+                output_dir=options.output_dir,
+                output_files=output_files,
+                media_kind=options.media_kind,
+                output_format=options.output_format,
+                error=error,
+            )
+        except (OSError, ValueError):
+            self._append_log("提示：下载历史写入失败，但不影响已完成的任务。")
+
+    def _release_queue_retry(self, task_id: str) -> None:
+        self.download_queue.release_retry(task_id)
+        self._start_next_queue()
 
     def _set_busy(self, busy: bool) -> None:
         enabled = not busy and self.toolchain.ready
@@ -863,6 +1170,7 @@ class MainWindow(QMainWindow):
             self._cleanup_active_cookie_file()
             if self._pending_toolchain_refresh:
                 self._apply_updated_toolchain()
+            QTimer.singleShot(0, self._start_next_queue)
 
     def _analysis_succeeded(self, info: MediaInfo) -> None:
         try:
@@ -922,6 +1230,8 @@ class MainWindow(QMainWindow):
 
     def _progress_changed(self, update: ProgressUpdate) -> None:
         percent = update.percent
+        if self._active_queue_task_id:
+            self.download_queue.update_progress(self._active_queue_task_id, percent)
         if percent is None:
             self.progress_bar.setRange(0, 0)
             progress_text = "下载中"
@@ -968,14 +1278,80 @@ class MainWindow(QMainWindow):
         if destination:
             summary += f"　|　保存到：{destination}"
         self.task_status.setText(summary)
+        output_files = tuple(str(path) for path in self._last_output_files)
+        options = self._active_download_options
+        title = self._active_download_title
+        if self._active_queue_task_id:
+            self.download_queue.mark_success(self._active_queue_task_id, output_files)
+        if options:
+            self._record_history(
+                options,
+                title=title,
+                status="success",
+                output_files=output_files,
+            )
+        self._active_queue_task_id = None
+        self._active_download_options = None
+        self._active_download_title = ""
 
     def _handle_download_warning(self, message: str) -> None:
         self._download_warning = message
         self._append_log(f"提示：{message}")
 
+    def _download_skipped(self, message: str) -> None:
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(1000)
+        self.progress_bar.setFormat("已跳过")
+        self.task_status.setText(message)
+        self._append_log(f"提示：{message}")
+        options = self._active_download_options
+        title = self._active_download_title
+        if self._active_queue_task_id:
+            self.download_queue.mark_success(self._active_queue_task_id, ())
+        if options:
+            self._record_history(options, title=title, status="success")
+        self._active_queue_task_id = None
+        self._active_download_options = None
+        self._active_download_title = ""
+
     def _download_failed(self, message: str) -> None:
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
+        if self._active_queue_task_id and self._active_download_options:
+            task_id = self._active_queue_task_id
+            options = self._active_download_options
+            task = self.download_queue.get(task_id)
+            title = self._active_download_title
+            if (
+                task
+                and is_transient_download_error(message)
+                and task.attempts <= self._automatic_retries
+            ):
+                delay_seconds = min(30, 2 ** task.attempts)
+                self.download_queue.mark_waiting_retry(task_id, message)
+                self.progress_bar.setFormat("等待自动重试")
+                self.task_status.setText(
+                    f"网络异常，{delay_seconds} 秒后自动重试（第 {task.attempts} 次失败）"
+                )
+                QTimer.singleShot(
+                    delay_seconds * 1000,
+                    lambda current_id=task_id: self._release_queue_retry(current_id),
+                )
+            else:
+                self.download_queue.mark_failed(task_id, message)
+                self._record_history(
+                    options,
+                    title=title,
+                    status="failed",
+                    error=message,
+                )
+                self.progress_bar.setFormat("下载失败")
+                self.task_status.setText("队列任务下载失败，已继续后续任务")
+                self._append_log(f"队列任务失败：{message}")
+            self._active_queue_task_id = None
+            self._active_download_options = None
+            self._active_download_title = ""
+            return
         if needs_fresh_browser_cookies(message):
             self.progress_bar.setFormat("需要浏览器 Cookie")
             self.task_status.setText("请选择浏览器 Cookie 后重新下载")
@@ -988,6 +1364,15 @@ class MainWindow(QMainWindow):
             return
         self.progress_bar.setFormat("下载失败")
         self.task_status.setText("下载失败")
+        if self._active_download_options:
+            self._record_history(
+                self._active_download_options,
+                title=self._active_download_title,
+                status="failed",
+                error=message,
+            )
+        self._active_download_options = None
+        self._active_download_title = ""
         self._show_error(message)
 
     def _cancelled(self) -> None:
@@ -995,6 +1380,17 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("已取消")
         self.task_status.setText("任务已取消；未完成的 .part 文件会保留以便续传")
+        if self._active_queue_task_id:
+            self.download_queue.mark_cancelled(self._active_queue_task_id)
+        if self._active_download_options:
+            self._record_history(
+                self._active_download_options,
+                title=self._active_download_title,
+                status="cancelled",
+            )
+        self._active_queue_task_id = None
+        self._active_download_options = None
+        self._active_download_title = ""
 
     def _media_kind_changed(self, _index: int | None = None) -> None:
         kind = self.media_kind_combo.currentData()
@@ -1211,7 +1607,7 @@ class MainWindow(QMainWindow):
         self._check_ytdlp_update(manual=False)
 
     def _check_ytdlp_update(self, *, manual: bool) -> None:
-        if self.ytdlp_updater.running:
+        if self.ytdlp_updater.running or self.app_updater.running:
             if manual:
                 self.statusBar().showMessage("yt-dlp 更新检查正在进行")
             return
@@ -1258,6 +1654,140 @@ class MainWindow(QMainWindow):
         self.toolchain = discover_toolchain()
         self.runner.toolchain = self.toolchain
         self._refresh_dependency_text()
+
+    def _auto_app_update_toggled(self, enabled: bool) -> None:
+        self.settings.setValue("auto_update_app", enabled)
+        if enabled:
+            QTimer.singleShot(0, self._auto_check_app_update)
+
+    def _auto_check_app_update(self) -> None:
+        if not self.auto_update_app_action.isChecked():
+            return
+        last_check = self.settings.value("app_last_update_check", 0, type=int)
+        if int(time.time()) - last_check < 12 * 60 * 60:
+            return
+        self._check_app_update(manual=False)
+
+    def _check_app_update(self, *, manual: bool) -> None:
+        if self.app_updater.running or self.ytdlp_updater.running:
+            if manual:
+                self.statusBar().showMessage("软件更新任务正在进行")
+            return
+        self._app_update_was_manual = manual
+        self.settings.setValue("app_last_update_check", int(time.time()))
+        self.app_updater.check()
+
+    def _app_update_started(self) -> None:
+        self.update_menu_button.setEnabled(False)
+        self.update_menu_button.setText("检查中…")
+        self.statusBar().showMessage("正在检查软件新版本…")
+
+    def _app_update_finished(self, result: AppUpdateResult) -> None:
+        self.update_menu_button.setEnabled(True)
+        self.update_menu_button.setText("更新")
+        if result.status == "error":
+            self._append_log(f"软件更新检查失败：{result.message}")
+            self.statusBar().showMessage("软件更新检查失败", 5000)
+            if self._app_update_was_manual:
+                self._show_warning(f"软件更新检查失败：{result.message}")
+            return
+        if result.status == "up_to_date":
+            self.statusBar().showMessage(result.message, 5000)
+            if self._app_update_was_manual:
+                QMessageBox.information(self, "软件已是最新版本", result.message)
+            return
+
+        question = QMessageBox(self)
+        question.setIcon(QMessageBox.Icon.Information)
+        question.setWindowTitle("发现软件新版本")
+        question.setText(f"发现视频下载器 {result.latest_version}")
+        question.setInformativeText(
+            "是否下载完整便携包？下载完成后会验证 GitHub 提供的 SHA-256，"
+            "安装前还会再次确认。"
+        )
+        download_button = question.addButton(
+            "下载更新",
+            QMessageBox.ButtonRole.AcceptRole,
+        )
+        release_button = question.addButton(
+            "查看发布页",
+            QMessageBox.ButtonRole.ActionRole,
+        )
+        question.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        question.exec()
+        if question.clickedButton() is release_button:
+            QDesktopServices.openUrl(QUrl(result.release_url))
+        elif question.clickedButton() is download_button:
+            if self.runner.busy:
+                self._show_warning("请等待当前下载任务结束后再更新软件。")
+                return
+            self.app_updater.download(result)
+
+    def _app_download_started(self) -> None:
+        self._app_update_download_active = True
+        self.download_button.setEnabled(False)
+        self.enqueue_button.setEnabled(False)
+        self.batch_add_button.setEnabled(False)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setFormat("正在下载软件更新…")
+        self.task_status.setText("正在从 GitHub 下载并校验软件更新包")
+
+    def _app_download_progress(self, downloaded: int, total: int) -> None:
+        if total > 0:
+            self.progress_bar.setRange(0, 1000)
+            self.progress_bar.setValue(round(downloaded * 1000 / total))
+            self.progress_bar.setFormat(f"更新下载 {downloaded * 100 / total:.1f}%")
+        self.task_status.setText(
+            f"软件更新：{self._format_bytes(downloaded)}"
+            + (f" / {self._format_bytes(total)}" if total else "")
+        )
+
+    def _app_download_finished(self, result: AppUpdateResult) -> None:
+        self._app_update_download_active = False
+        self.download_button.setEnabled(self.toolchain.ready and not self.runner.busy)
+        self.enqueue_button.setEnabled(True)
+        self.batch_add_button.setEnabled(True)
+        if result.status == "error" or not result.downloaded_path:
+            self.progress_bar.setRange(0, 1000)
+            self.progress_bar.setValue(0)
+            self.progress_bar.setFormat("更新下载失败")
+            self.task_status.setText("软件更新下载或校验失败")
+            self._show_warning(result.message)
+            return
+
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(1000)
+        self.progress_bar.setFormat("更新已校验")
+        if not getattr(sys, "frozen", False):
+            self.task_status.setText("源码运行模式不自动替换程序，请从 Release 获取新版本")
+            QMessageBox.information(
+                self,
+                "更新包已下载",
+                f"{result.message}\n\n当前是源码运行模式，不会自动替换项目文件。",
+            )
+            QDesktopServices.openUrl(QUrl(result.release_url))
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "安装并重启",
+            f"{result.message}\n\n现在退出软件、保留当前版本备份并安装新版本吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self.task_status.setText("更新包已下载；稍后可再次检查更新进行安装")
+            return
+        try:
+            launch_portable_update(
+                result.downloaded_path,
+                Path(sys.executable),
+                __version__,
+            )
+        except (OSError, ValueError) as exc:
+            self._show_warning(f"无法启动软件更新程序：{exc}")
+            return
+        QApplication.quit()
 
     def _open_output_dir(self) -> None:
         try:

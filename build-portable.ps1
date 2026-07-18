@@ -1,5 +1,6 @@
 param(
-    [switch]$SkipZip
+    [switch]$SkipZip,
+    [string]$CertificateThumbprint = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,7 +55,27 @@ if (Test-Path -LiteralPath $projectYtDlp -PathType Leaf) {
     Copy-Item -LiteralPath $projectYtDlp -Destination $ytDlpTarget -Force
 } else {
     Write-Host "Downloading the official yt-dlp Windows executable..."
-    Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile $ytDlpTarget
+    $ytDlpTemp = "$ytDlpTarget.tmp"
+    $checksumTemp = Join-Path $stagingRoot "SHA2-256SUMS.tmp"
+    try {
+        Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile $ytDlpTemp
+        Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS" -OutFile $checksumTemp
+        $checksumLine = Get-Content -LiteralPath $checksumTemp | Where-Object {
+            $_ -match '^[0-9a-fA-F]{64}\s+\*?yt-dlp\.exe$'
+        } | Select-Object -First 1
+        if (-not $checksumLine) {
+            throw "The official checksum list does not contain yt-dlp.exe."
+        }
+        $expectedHash = ($checksumLine -split '\s+')[0].ToUpperInvariant()
+        $actualHash = (Get-FileHash -LiteralPath $ytDlpTemp -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($actualHash -ne $expectedHash) {
+            throw "The downloaded yt-dlp.exe failed SHA-256 verification."
+        }
+        Move-Item -LiteralPath $ytDlpTemp -Destination $ytDlpTarget -Force
+    } finally {
+        Remove-Item -LiteralPath $ytDlpTemp -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $checksumTemp -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $ffmpegSource = Resolve-ToolPath -Name "ffmpeg.exe" -ProjectCandidate (Join-Path $projectRoot "tools\ffmpeg.exe")
@@ -91,6 +112,32 @@ if ($LASTEXITCODE -ne 0) {
 $portableDir = Join-Path $distRoot "VideoDownloader"
 if (-not (Test-Path -LiteralPath (Join-Path $portableDir "VideoDownloader.exe") -PathType Leaf)) {
     throw "VideoDownloader.exe was not found after the build."
+}
+
+if ($CertificateThumbprint) {
+    $signTool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if (-not $signTool) {
+        $kitsRoot = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+        if (Test-Path -LiteralPath $kitsRoot -PathType Container) {
+            $signTool = Get-ChildItem -LiteralPath $kitsRoot -Recurse -Filter signtool.exe |
+                Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+        }
+    }
+    if (-not $signTool) {
+        throw "signtool.exe was not found. Install the Windows SDK before signing."
+    }
+    $signToolPath = if ($signTool.Source) { $signTool.Source } else { $signTool.FullName }
+    $applicationExe = Join-Path $portableDir "VideoDownloader.exe"
+    & $signToolPath sign /sha1 $CertificateThumbprint /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $applicationExe
+    if ($LASTEXITCODE -ne 0) {
+        throw "Code signing failed."
+    }
+    & $signToolPath verify /pa $applicationExe
+    if ($LASTEXITCODE -ne 0) {
+        throw "Code signature verification failed."
+    }
 }
 Copy-Item -LiteralPath (Join-Path $projectRoot "PORTABLE_README.txt") -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot "THIRD_PARTY_NOTICES.md") -Destination $portableDir -Force

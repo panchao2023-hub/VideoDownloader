@@ -102,3 +102,21 @@ def test_success_exit_without_output_file_still_fails_task() -> None:
 
     assert failures and "没有生成视频文件" in failures[0]
     assert not successes
+
+
+def test_download_archive_skip_is_not_reported_as_failure(tmp_path) -> None:
+    runner = RecordingRunner()
+    skipped: list[str] = []
+    failures: list[str] = []
+    runner.download_skipped.connect(skipped.append)
+    runner.download_failed.connect(failures.append)
+    runner.download(DownloadOptions(url="https://example.com/video", output_dir=tmp_path))
+    runner._handle_line(
+        "[download] abc123: has already been recorded in the archive",
+        is_error=False,
+    )
+
+    runner._process_finished(0, QProcess.ExitStatus.NormalExit)
+
+    assert skipped and "已跳过" in skipped[0]
+    assert not failures

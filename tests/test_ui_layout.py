@@ -65,10 +65,17 @@ def test_settings_controls_do_not_collapse_at_minimum_window_size(tmp_path) -> N
         assert window.verify_douyin_button.text() == "打开验证"
         assert window.clear_douyin_button.text() == "清除数据"
     assert window.auto_update_action.isChecked()
+    assert window.auto_update_app_action.isChecked()
     assert window.check_update_action.text() == "立即检查更新"
+    assert window.check_app_update_action.text() == "检查软件新版本"
+    assert window.queue_button.text() == "队列"
+    assert window.history_button.text() == "历史"
+    assert window.settings_button.text() == "设置"
     assert window.action_card.isVisible()
     assert window.download_button.isVisible()
     assert window.download_button.width() >= 300
+    assert window.enqueue_button.width() >= 150
+    assert window.batch_add_button.width() >= 150
     assert {shortcut.key().toString() for shortcut in window._shortcuts} == {
         "Ctrl+L",
         "Ctrl+Shift+B",
@@ -241,4 +248,60 @@ def test_playlist_analysis_sets_actual_count_and_full_default_range(tmp_path) ->
     assert "共 6 个视频" in window.media_meta.text()
     window.playlist_start_spin.setValue(4)
     assert window.playlist_end_spin.minimum() == 4
+    window.close()
+
+
+def test_current_url_can_be_added_to_persistent_queue(tmp_path, monkeypatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    settings.setValue("output_dir", str(tmp_path / "downloads"))
+    window = MainWindow(settings=settings)
+    window.url_edit.setText("https://example.com/video/123")
+    starts = []
+    monkeypatch.setattr(window, "_start_next_queue", lambda: starts.append(True))
+
+    window._enqueue_current()
+
+    assert len(window.download_queue.tasks) == 1
+    task = window.download_queue.tasks[0]
+    assert task.options.url == "https://example.com/video/123"
+    assert task.options.output_format == "mp4"
+    assert task.cookie_source == window._selected_cookie_source()
+    assert starts == [True]
+    assert window.queue_button.text() == "队列 1"
+    window.close()
+
+
+def test_next_queue_task_prepares_cookie_at_run_time(tmp_path, monkeypatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    settings.setValue("output_dir", str(tmp_path / "downloads"))
+    window = MainWindow(settings=settings)
+    options = window._collect_download_options("https://example.com/video/456")
+    task = window.download_queue.add(
+        options,
+        cookie_source="edge",
+        title="队列测试",
+    )
+    prepared = []
+    started = []
+    monkeypatch.setattr(
+        window,
+        "_prepare_cookie_source",
+        lambda url, source: prepared.append((url, source)) or ("edge", None),
+    )
+    monkeypatch.setattr(
+        window,
+        "_start_download",
+        lambda options, *, title, queue_task_id: started.append(
+            (options, title, queue_task_id)
+        ),
+    )
+
+    window._start_next_queue()
+
+    assert prepared == [(task.options.url, "edge")]
+    assert started[0][0].cookie_browser == "edge"
+    assert started[0][1:] == ("队列测试", task.id)
+    assert window.download_queue.get(task.id).status == "running"
     window.close()
