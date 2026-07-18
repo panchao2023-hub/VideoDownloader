@@ -1,0 +1,51 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - name: Install Python dependencies
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+      - name: Verify FFmpeg is available
+        shell: pwsh
+        run: |
+          Get-Command ffmpeg.exe -ErrorAction Stop
+          Get-Command ffprobe.exe -ErrorAction Stop
+          Get-Command deno.exe -ErrorAction Stop
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .\.venv\Scripts\python.exe -m pytest -q
+      - name: Verify tag matches application version
+        shell: pwsh
+        run: |
+          $version = (& .\.venv\Scripts\python.exe -c "from video_downloader import __version__; print(__version__)").Trim()
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match application version v$version."
+          }
+      - name: Build portable package
+        shell: pwsh
+        run: .\build-portable.ps1
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/VideoDownloader-v*-win-x64.zip
+          generate_release_notes: true

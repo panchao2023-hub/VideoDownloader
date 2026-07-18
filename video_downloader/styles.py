@@ -357,7 +357,7 @@ QPushButton#dangerButton:disabled {
     border-color: #ebe5e5;
 }
 
-QToolButton#updateButton {
+QToolButton#updateButton, QToolButton#headerActionButton {
     min-height: 20px;
     color: #344054;
     background: #ffffff;
@@ -368,7 +368,7 @@ QToolButton#updateButton {
     font-weight: 600;
 }
 
-QToolButton#updateButton:hover {
+QToolButton#updateButton:hover, QToolButton#headerActionButton:hover {
     background: #f8fafc;
     border-color: #9dacbf;
 }
@@ -389,6 +389,31 @@ QMenu::item {
 QMenu::item:selected {
     color: #175cd3;
     background: #eff6ff;
+}
+
+QTableWidget {
+    color: #172033;
+    background: #ffffff;
+    alternate-background-color: #f8fafc;
+    border: 1px solid #d8e0ec;
+    border-radius: 10px;
+    gridline-color: #e9edf3;
+    selection-color: #175cd3;
+    selection-background-color: #eaf2ff;
+    outline: none;
+}
+
+QTableWidget::item {
+    padding: 7px 8px;
+}
+
+QHeaderView::section {
+    color: #475467;
+    background: #f4f7fb;
+    border: none;
+    border-bottom: 1px solid #d8e0ec;
+    padding: 8px;
+    font-weight: 600;
 }
 
 QProgressBar {

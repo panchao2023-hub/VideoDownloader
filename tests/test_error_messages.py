@@ -2,6 +2,7 @@ from video_downloader.error_messages import (
     browser_cookie_read_failed,
     browser_cookie_read_guidance,
     fresh_cookie_guidance,
+    is_transient_download_error,
     needs_fresh_browser_cookies,
 )
 
@@ -45,3 +46,9 @@ def test_detects_cookie_database_copy_or_decryption_errors() -> None:
     )
     assert "Firefox" in decrypt_guidance
     assert "管理员" in decrypt_guidance
+
+
+def test_transient_network_errors_are_retryable_but_cookie_errors_are_not() -> None:
+    assert is_transient_download_error("ERROR: HTTP Error 503: Service Unavailable")
+    assert is_transient_download_error("connection reset by peer")
+    assert not is_transient_download_error("Fresh cookies are needed")

@@ -25,6 +25,7 @@ class YtDlpRunner(QObject):
     postprocessing = Signal()
     output_file = Signal(str)
     download_warning = Signal(str)
+    download_skipped = Signal(str)
     download_succeeded = Signal(object)
     download_failed = Signal(str)
     cancelled = Signal()
@@ -46,6 +47,7 @@ class YtDlpRunner(QObject):
         self._stderr_text: list[str] = []
         self._output_files: list[str] = []
         self._subtitle_failure: str | None = None
+        self._skipped_reason: str | None = None
         self._download_options: DownloadOptions | None = None
         self._subtitle_fallback_attempted = False
         self._cancel_requested = False
@@ -108,6 +110,7 @@ class YtDlpRunner(QObject):
         self._stderr_text.clear()
         self._output_files.clear()
         self._subtitle_failure = None
+        self._skipped_reason = None
         self._download_options = download_options
         self._subtitle_fallback_attempted = False
         self._cancel_requested = False
@@ -169,6 +172,13 @@ class YtDlpRunner(QObject):
                 else:
                     self._subtitle_failure = "字幕下载失败"
 
+        normalized = text.casefold()
+        if (
+            "has already been recorded in the archive" in normalized
+            or "has already been downloaded" in normalized
+        ):
+            self._skipped_reason = "内容已在下载记录中，本次已跳过"
+
         try:
             parsed = parse_structured_line(text)
         except (json.JSONDecodeError, TypeError, ValueError):
@@ -226,6 +236,8 @@ class YtDlpRunner(QObject):
             elif self._should_retry_without_subtitles(exit_code, exit_status):
                 self._retry_without_subtitles()
                 return
+            elif succeeded and self._skipped_reason:
+                self.download_skipped.emit(self._skipped_reason)
             elif succeeded:
                 self.download_failed.emit(
                     "yt-dlp 没有生成视频文件。请查看运行日志了解具体原因。"
