@@ -1,0 +1,15 @@
+.venv/
+.packages/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+build/
+dist/
+release/
+*.spec
+downloads/
+*-preview.ini
+tools/*.exe
+tools/*.dll
+!tools/.gitkeep

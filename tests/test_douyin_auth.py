@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+import time
+
+from video_downloader.douyin_auth import (
+    BrowserCookie,
+    is_douyin_url,
+    purge_profile_data_if_requested,
+    request_profile_data_purge,
+    write_netscape_cookie_file,
+)
+
+
+def test_douyin_url_detection_does_not_accept_lookalike_hosts() -> None:
+    assert is_douyin_url("https://www.douyin.com/video/123")
+    assert is_douyin_url("https://v.douyin.com/abc/")
+    assert not is_douyin_url("https://douyin.com.example.org/video/123")
+    assert not is_douyin_url("https://example.org/?next=https://douyin.com")
+
+
+def test_cookie_export_contains_only_valid_douyin_records() -> None:
+    cookies = [
+        BrowserCookie(
+            domain=".douyin.com",
+            path="/",
+            name=b"ttwid",
+            value=b"safe-value",
+            secure=True,
+            http_only=True,
+            expires=int(time.time()) + 3600,
+        ),
+        BrowserCookie(
+            domain=".example.com",
+            path="/",
+            name=b"private",
+            value=b"must-not-leak",
+            secure=True,
+            http_only=False,
+            expires=0,
+        ),
+        BrowserCookie(
+            domain=".douyin.com",
+            path="/",
+            name=b"expired",
+            value=b"old",
+            secure=False,
+            http_only=False,
+            expires=1,
+        ),
+    ]
+
+    path = write_netscape_cookie_file(cookies)
+    assert path is not None
+    try:
+        content = path.read_bytes()
+        assert b"#HttpOnly_.douyin.com\tTRUE\t/\tTRUE" in content
+        assert b"ttwid\tsafe-value" in content
+        assert b"must-not-leak" not in content
+        assert b"expired" not in content
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def test_cookie_export_returns_none_without_douyin_cookie() -> None:
+    assert write_netscape_cookie_file([]) is None
+
+
+def test_requested_profile_purge_removes_only_webengine_data(tmp_path) -> None:
+    profile_root = tmp_path / "douyin"
+    profile_dir = profile_root / "profile"
+    cache_dir = profile_root / "cache"
+    unrelated = profile_root / "keep-me.txt"
+    profile_dir.mkdir(parents=True)
+    cache_dir.mkdir()
+    (profile_dir / "Local Storage").mkdir()
+    (profile_dir / "Local Storage" / "data").write_text("private", encoding="utf-8")
+    (cache_dir / "cache.bin").write_bytes(b"cache")
+    unrelated.write_text("keep", encoding="utf-8")
+
+    marker = request_profile_data_purge(profile_root)
+
+    assert marker.is_file()
+    assert purge_profile_data_if_requested(profile_root)
+    assert not profile_dir.exists()
+    assert not cache_dir.exists()
+    assert not marker.exists()
+    assert unrelated.read_text(encoding="utf-8") == "keep"
+    assert not purge_profile_data_if_requested(profile_root)
