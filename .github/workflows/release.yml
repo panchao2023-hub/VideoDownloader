@@ -24,11 +24,41 @@ jobs:
         run: |
           python -m venv .venv
           .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-      - name: Verify FFmpeg is available
+      - name: Install verified FFmpeg build
         shell: pwsh
         run: |
-          Get-Command ffmpeg.exe -ErrorAction Stop
-          Get-Command ffprobe.exe -ErrorAction Stop
+          $archiveName = "ffmpeg-master-latest-win64-gpl.zip"
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $checksums = Join-Path $env:RUNNER_TEMP "ffmpeg-checksums.sha256"
+          $expanded = Join-Path $env:RUNNER_TEMP "ffmpeg-build"
+          Invoke-WebRequest `
+            -Uri "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/$archiveName" `
+            -OutFile $archive
+          Invoke-WebRequest `
+            -Uri "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/checksums.sha256" `
+            -OutFile $checksums
+          $checksumLine = Get-Content -LiteralPath $checksums | Where-Object {
+            $_ -match "^[0-9a-fA-F]{64}\s+\*?$([regex]::Escape($archiveName))$"
+          } | Select-Object -First 1
+          if (-not $checksumLine) {
+            throw "The official FFmpeg checksum list does not contain $archiveName."
+          }
+          $expectedHash = ($checksumLine -split '\s+')[0].ToUpperInvariant()
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "The downloaded FFmpeg archive failed SHA-256 verification."
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $expanded -Force
+          $ffmpeg = Get-ChildItem -LiteralPath $expanded -Recurse -Filter ffmpeg.exe |
+            Select-Object -First 1
+          $ffprobe = Get-ChildItem -LiteralPath $expanded -Recurse -Filter ffprobe.exe |
+            Select-Object -First 1
+          if (-not $ffmpeg -or -not $ffprobe) {
+            throw "The verified FFmpeg archive does not contain ffmpeg.exe and ffprobe.exe."
+          }
+          New-Item -ItemType Directory -Path tools -Force | Out-Null
+          Copy-Item -LiteralPath $ffmpeg.FullName -Destination tools\ffmpeg.exe -Force
+          Copy-Item -LiteralPath $ffprobe.FullName -Destination tools\ffprobe.exe -Force
           Get-Command deno.exe -ErrorAction Stop
       - name: Run tests
         env:
