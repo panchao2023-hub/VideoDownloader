@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+import os
 from pathlib import Path
 import sys
 import time
 
-from PySide6.QtCore import QSettings, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtCore import QProcess, QSettings, QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
@@ -101,6 +102,7 @@ class MainWindow(QMainWindow):
         self._active_output_dir: Path | None = None
         self._active_cookie_file: Path | None = None
         self._douyin_session: DouyinSession | None = None
+        self._douyin_auth_state = "unverified"
         self._download_warning: str | None = None
         self._update_was_manual = False
         self._app_update_was_manual = False
@@ -877,8 +879,8 @@ class MainWindow(QMainWindow):
             cookie_file = session.create_cookie_file()
         if cookie_file is None:
             raise OptionValidationError(
-                "没有读取到可用的抖音 Cookie。请在内置页面刷新视频、完成验证，"
-                "确认视频能够播放后再返回下载器。"
+                "没有读取到可用的抖音 Cookie。请在内置页面完成登录或安全验证后"
+                "返回下载器；视频无需在验证页中成功播放。"
             )
         self._active_cookie_file = cookie_file
         return None, cookie_file
@@ -1177,6 +1179,7 @@ class MainWindow(QMainWindow):
             self._analyzed_url = AnalysisRequest(url=self.url_edit.text()).validated().url
         except OptionValidationError:
             self._analyzed_url = self.url_edit.text().strip()
+        self._mark_builtin_douyin_verified(self._analyzed_url)
         self._analyzed_playlist_count = (
             info.playlist_count if info.is_playlist else None
         )
@@ -1209,7 +1212,14 @@ class MainWindow(QMainWindow):
             self.progress_bar.setFormat("需要浏览器 Cookie")
             self.media_title.setText("抖音需要浏览器 Cookie")
             self._set_media_state("需要 Cookie", "error")
-            self.media_meta.setText("请先在浏览器打开视频并完成验证，再选择同一浏览器重试")
+            if self._selected_cookie_source() == "builtin":
+                self.media_meta.setText(
+                    "当前会话未被 yt-dlp 接受；内置页面无需确认视频能够播放"
+                )
+            else:
+                self.media_meta.setText(
+                    "请先在浏览器打开视频并完成验证，再选择同一浏览器重试"
+                )
             self.task_status.setText("请选择浏览器 Cookie 后重新分析")
             self._handle_fresh_cookie_error(self._analyze)
             return
@@ -1281,6 +1291,8 @@ class MainWindow(QMainWindow):
         output_files = tuple(str(path) for path in self._last_output_files)
         options = self._active_download_options
         title = self._active_download_title
+        if options:
+            self._mark_builtin_douyin_verified(options.url)
         if self._active_queue_task_id:
             self.download_queue.mark_success(self._active_queue_task_id, output_files)
         if options:
@@ -1306,6 +1318,8 @@ class MainWindow(QMainWindow):
         self._append_log(f"提示：{message}")
         options = self._active_download_options
         title = self._active_download_title
+        if options:
+            self._mark_builtin_douyin_verified(options.url)
         if self._active_queue_task_id:
             self.download_queue.mark_success(self._active_queue_task_id, ())
         if options:
@@ -1487,7 +1501,7 @@ class MainWindow(QMainWindow):
         if builtin_selected and self._douyin_session:
             self._update_douyin_cookie_status(self._douyin_session.cookie_count)
         elif builtin_selected:
-            self._set_auth_status("首次使用抖音时会自动打开内置验证页", "ready")
+            self._set_douyin_auth_state(self._douyin_auth_state, 0)
         elif source:
             self._set_auth_status(
                 f"将从 {self.cookie_combo.currentText()} 读取 Cookie，请先正常退出浏览器",
@@ -1511,7 +1525,9 @@ class MainWindow(QMainWindow):
         except RuntimeError as exc:
             self._show_warning(str(exc))
             return False
-        self._update_douyin_cookie_status(session.cookie_count)
+        if accepted:
+            state = "session_ready" if session.cookie_count else "unverified"
+            self._set_douyin_auth_state(state, session.cookie_count)
         return accepted
 
     def _clear_douyin_login(self) -> None:
@@ -1530,38 +1546,128 @@ class MainWindow(QMainWindow):
         except RuntimeError as exc:
             self._show_warning(str(exc))
             return
-        self._update_douyin_cookie_status(0)
+        self._set_douyin_auth_state("unverified", 0)
         self._set_auth_status("Cookie 已清除 · 重启软件后完成全部网站数据清理", "warning")
         self._append_log(
             "已清除内置验证页 Cookie；缓存、本地存储等数据将在下次启动前彻底删除。"
         )
-        QMessageBox.information(
-            self,
-            "清理已安排",
-            "Cookie 已立即清除。请在方便时重启软件，届时会在打开内置网页前"
-            "彻底删除其缓存、本地存储和其他登录数据。",
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Information)
+        dialog.setWindowTitle("清理已安排")
+        dialog.setText("Cookie 已立即清除")
+        dialog.setInformativeText(
+            "重启后会在打开内置网页前彻底删除缓存、本地存储和其他登录数据。"
         )
+        restart_button = dialog.addButton(
+            "立即重启并验证",
+            QMessageBox.ButtonRole.AcceptRole,
+        )
+        later_button = dialog.addButton("稍后重启", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(restart_button)
+        dialog.setEscapeButton(later_button)
+        dialog.exec()
+        if dialog.clickedButton() is restart_button:
+            self._restart_for_douyin_verification()
 
     def _update_douyin_cookie_status(self, count: int) -> None:
+        if count <= 0:
+            self._set_douyin_auth_state("unverified", 0)
+        elif self._douyin_auth_state in {"verified", "expired"}:
+            self._set_douyin_auth_state(self._douyin_auth_state, count)
+        else:
+            self._set_douyin_auth_state("session_ready", count)
+
+    def _set_douyin_auth_state(self, state: str, count: int | None = None) -> None:
+        if state not in {"unverified", "session_ready", "verified", "expired"}:
+            raise ValueError(f"未知的抖音验证状态：{state}")
+        self._douyin_auth_state = state
         index = self.cookie_combo.findData("builtin")
         if index < 0:
             return
-        if count:
-            self.cookie_combo.setItemText(index, "内置抖音（已验证）")
-            self.cookie_combo.setItemData(
-                index,
-                f"已保存 {count} 条抖音站点 Cookie；过期时点击“验证”刷新",
-                Qt.ItemDataRole.ToolTipRole,
-            )
-            self._set_auth_status(f"内置验证可用 · 已保存 {count} 条抖音 Cookie", "success")
-        else:
-            self.cookie_combo.setItemText(index, "内置抖音验证（推荐）")
-            self.cookie_combo.setItemData(
-                index,
+        cookie_count = max(0, int(count or 0))
+        presentation = {
+            "unverified": (
+                "内置抖音验证（推荐）",
                 "首次分析抖音链接时会自动打开内置验证页面",
-                Qt.ItemDataRole.ToolTipRole,
+                "尚未验证 · 分析抖音链接时会自动打开验证页",
+                "ready",
+            ),
+            "session_ready": (
+                "内置抖音（待校验）",
+                f"已获取 {cookie_count} 条抖音站点 Cookie；分析成功后才确认有效",
+                f"已获取 {cookie_count} 条 Cookie · 等待 yt-dlp 校验",
+                "warning",
+            ),
+            "verified": (
+                "内置抖音（验证成功）",
+                f"yt-dlp 已确认当前会话可用；已保存 {cookie_count} 条抖音 Cookie",
+                f"yt-dlp 已确认验证成功 · 已保存 {cookie_count} 条 Cookie",
+                "success",
+            ),
+            "expired": (
+                "内置抖音（已失效）",
+                "当前 Cookie 未被 yt-dlp 接受；请清除数据并重新验证",
+                "当前 Cookie 已失效 · 请清除数据并重新验证",
+                "warning",
+            ),
+        }
+        item_text, tooltip, status_text, status_state = presentation[state]
+        self.cookie_combo.setItemText(index, item_text)
+        self.cookie_combo.setItemData(
+            index,
+            tooltip,
+            Qt.ItemDataRole.ToolTipRole,
+        )
+        if self._selected_cookie_source() == "builtin":
+            self._set_auth_status(status_text, status_state)
+
+    def _mark_builtin_douyin_verified(self, url: str) -> None:
+        if self._selected_cookie_source() != "builtin" or not is_douyin_url(url):
+            return
+        count = self._douyin_session.cookie_count if self._douyin_session else 0
+        self._set_douyin_auth_state("verified", count)
+
+    def _build_douyin_restart_command(self) -> tuple[str, list[str], str]:
+        program = str(Path(sys.executable).resolve())
+        restart_args = [
+            "--restart-after-pid",
+            str(os.getpid()),
+            "--verify-douyin",
+        ]
+        url = self.url_edit.text().strip()
+        if url:
+            restart_args.extend(("--url", url))
+        if getattr(sys, "frozen", False):
+            return program, restart_args, str(Path(program).parent)
+        app_path = Path(__file__).resolve().parents[1] / "app.py"
+        return program, [str(app_path), *restart_args], str(app_path.parent)
+
+    def _restart_for_douyin_verification(self) -> None:
+        if self.runner.busy:
+            self._show_warning("请先等待当前任务结束或取消任务，再重启抖音验证。")
+            return
+        program, arguments, working_directory = self._build_douyin_restart_command()
+        result = QProcess.startDetached(program, arguments, working_directory)
+        started = result[0] if isinstance(result, tuple) else bool(result)
+        if not started:
+            self._show_warning(
+                "无法自动重启软件。请手动退出并重新打开，然后点击“验证”。"
             )
-            self._set_auth_status("尚未验证 · 分析抖音链接时会自动打开验证页", "ready")
+            return
+        self._append_log("正在重启软件并重新打开抖音验证页……")
+        self.close()
+
+    def _clear_and_restart_douyin_verification(self) -> None:
+        try:
+            self._ensure_douyin_session().clear_login_data()
+        except RuntimeError as exc:
+            self._show_warning(str(exc))
+            return
+        self._set_douyin_auth_state("unverified", 0)
+        self._append_log(
+            "已清除 Cookie，并安排在重启后彻底删除内置网页的缓存和本地存储。"
+        )
+        self._restart_for_douyin_verification()
 
     def _set_auth_status(self, text: str, state: str) -> None:
         self.auth_status_label.setText(text)
@@ -1587,10 +1693,12 @@ class MainWindow(QMainWindow):
         session = self._douyin_session
         if not session or session.cookie_count <= 0:
             self._show_warning(
-                "没有读取到抖音 Cookie。请确认内置页面已经打开视频并完成验证。"
+                "没有读取到抖音 Cookie。请确认内置页面已完成登录或安全验证；"
+                "视频无需在验证页中成功播放。"
             )
             return
-        self.task_status.setText("网页验证完成，正在自动重试")
+        self._set_douyin_auth_state("session_ready", session.cookie_count)
+        self.task_status.setText("已获取 Cookie，正在交给 yt-dlp 校验")
         retry()
 
     def _auto_update_toggled(self, enabled: bool) -> None:
@@ -1854,11 +1962,16 @@ class MainWindow(QMainWindow):
         retry: Callable[[], None],
     ) -> None:
         if self._selected_cookie_source() == "builtin":
+            count = self._douyin_session.cookie_count if self._douyin_session else 0
+            self._set_douyin_auth_state("expired", count)
             self._append_log(
-                "提示：当前抖音 Cookie 已过期或未通过校验，正在等待重新进行网页验证。"
+                "提示：当前抖音 Cookie 未被 yt-dlp 接受。为避免重复弹出验证页，"
+                "软件已停止自动重试。"
             )
-            self.task_status.setText("请在内置抖音页面刷新视频并完成验证")
-            self._schedule_after_task(lambda: self._verify_and_retry(retry))
+            self.task_status.setText("内置 Cookie 已失效，请选择清理重验或外部浏览器")
+            self._schedule_after_task(
+                lambda: self._show_builtin_cookie_expired_dialog(retry)
+            )
             return
 
         current_browser = self._selected_cookie()
@@ -1889,18 +2002,68 @@ class MainWindow(QMainWindow):
         )
         self._schedule_after_task(retry)
 
-    def _prompt_cookie_browser(self) -> str | None:
+    def _show_builtin_cookie_expired_dialog(
+        self,
+        retry: Callable[[], None],
+    ) -> None:
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle("内置抖音验证已失效")
+        dialog.setText("当前 Cookie 未被 yt-dlp 接受")
+        dialog.setInformativeText(
+            "内置页面无法播放视频通常只是 H.264 解码兼容问题，不代表验证失败。"
+            "这次错误说明网站没有接受当前会话，建议彻底清除旧网站数据后重新验证。"
+        )
+        clear_button = dialog.addButton(
+            "清除数据并重启验证",
+            QMessageBox.ButtonRole.AcceptRole,
+        )
+        external_button = dialog.addButton(
+            "改用外部浏览器",
+            QMessageBox.ButtonRole.ActionRole,
+        )
+        cancel_button = dialog.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(clear_button)
+        dialog.setEscapeButton(cancel_button)
+        dialog.exec()
+
+        if dialog.clickedButton() is clear_button:
+            self._clear_and_restart_douyin_verification()
+            return
+        if dialog.clickedButton() is not external_button:
+            return
+
+        selected_source = self._prompt_cookie_browser(include_builtin=False)
+        if not selected_source:
+            self._focus_cookie_combo()
+            return
+        index = self.cookie_combo.findData(selected_source)
+        if index < 0:
+            return
+        self.cookie_combo.setCurrentIndex(index)
+        self.task_status.setText(
+            f"将使用 {self.cookie_combo.currentText()} Cookie 自动重试"
+        )
+        self._schedule_after_task(retry)
+
+    def _prompt_cookie_browser(self, *, include_builtin: bool = True) -> str | None:
         dialog = QMessageBox(self)
         dialog.setIcon(QMessageBox.Icon.Warning)
         dialog.setWindowTitle("抖音需要浏览器 Cookie")
         dialog.setText("抖音拒绝了不带最新 Cookie 的请求")
-        dialog.setInformativeText(
-            "推荐使用软件内置验证，不需要安装 Firefox。公开内容通常无需登录；"
-            "如果抖音显示验证码或登录要求，请在网页中正常完成。"
-        )
+        if include_builtin:
+            dialog.setInformativeText(
+                "推荐使用软件内置验证，不需要安装 Firefox。公开内容通常无需登录；"
+                "如果抖音显示验证码或登录要求，请在网页中正常完成。"
+            )
+        else:
+            dialog.setInformativeText(
+                "请选择已经打开过目标视频并完成网站验证的浏览器。"
+                "读取 Cookie 前请先正常退出该浏览器。"
+            )
         browser_buttons: list[tuple[QPushButton, str]] = []
         choices = []
-        if WEBENGINE_AVAILABLE:
+        if include_builtin and WEBENGINE_AVAILABLE:
             choices.append(("使用内置验证（推荐）", "builtin"))
         choices.extend((
             ("使用 Firefox 重试（推荐）", "firefox"),

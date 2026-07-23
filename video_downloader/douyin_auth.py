@@ -33,6 +33,11 @@ except ImportError:  # pragma: no cover - exercised only in incomplete installat
 WEBENGINE_AVAILABLE = QWebEngineProfile is not None and QWebEngineView is not None
 DOUYIN_HOST_SUFFIXES = ("douyin.com", "iesdouyin.com")
 PROFILE_PURGE_MARKER = ".clear-on-next-start"
+H264_CODEC_QUERY = 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"'
+H264_COMPATIBILITY_NOTICE = (
+    "内置验证页可能无法播放部分 H.264 视频，但这不影响 Cookie 验证和下载。"
+    "完成抖音要求的登录或安全验证后即可返回下载器。"
+)
 
 
 def _profile_data_paths(profile_root: Path) -> tuple[Path, Path]:
@@ -73,6 +78,16 @@ def is_douyin_url(url: str) -> bool:
     except ValueError:
         return False
     return any(host == suffix or host.endswith(f".{suffix}") for suffix in DOUYIN_HOST_SUFFIXES)
+
+
+def codec_compatibility_notice(codec_support: object) -> str:
+    """Return a user-facing notice when Qt WebEngine cannot decode H.264/AAC."""
+
+    return (
+        ""
+        if str(codec_support or "").strip().lower() in {"maybe", "probably"}
+        else H264_COMPATIBILITY_NOTICE
+    )
 
 
 def _is_douyin_cookie_domain(domain: str) -> bool:
@@ -264,16 +279,22 @@ class DouyinAuthDialog(QDialog):
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
 
-        heading = QLabel("请在下方正常打开视频，并完成抖音要求的登录或安全验证")
+        heading = QLabel("请在下方完成抖音要求的登录或安全验证")
         heading.setObjectName("sectionTitle")
         hint = QLabel(
             "账号密码只会提交给抖音网页。本软件仅保存抖音域名的会话 Cookie，"
-            "不会读取 Chrome、Edge 或 Firefox。"
+            "不会读取 Chrome、Edge 或 Firefox。视频无需在此窗口中成功播放。"
         )
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         root.addWidget(heading)
         root.addWidget(hint)
+
+        self.compatibility_notice = QLabel()
+        self.compatibility_notice.setObjectName("compatibilityNotice")
+        self.compatibility_notice.setWordWrap(True)
+        self.compatibility_notice.hide()
+        root.addWidget(self.compatibility_notice)
 
         toolbar = QHBoxLayout()
         self.back_button = QPushButton("返回")
@@ -295,7 +316,7 @@ class DouyinAuthDialog(QDialog):
         self.load_state = QLabel("正在打开抖音页面……")
         self.load_state.setObjectName("muted")
         cancel_button = QPushButton("取消")
-        done_button = QPushButton("验证完成，返回下载器")
+        done_button = QPushButton("已完成网页操作，返回并校验")
         done_button.setObjectName("primaryButton")
         footer.addWidget(self.load_state, 1)
         footer.addWidget(cancel_button)
@@ -316,6 +337,18 @@ class DouyinAuthDialog(QDialog):
 
     def _load_finished(self, succeeded: bool) -> None:
         if succeeded:
-            self.load_state.setText("页面已打开；确认视频可播放后点击右侧按钮")
+            self.load_state.setText(
+                "页面已打开；完成登录或安全验证后即可返回，不要求视频能够播放"
+            )
+            self.web_view.page().runJavaScript(
+                "document.createElement('video').canPlayType("
+                f"{H264_CODEC_QUERY!r})",
+                self._codec_support_checked,
+            )
         else:
             self.load_state.setText("页面加载失败，请检查网络后点击“刷新”")
+
+    def _codec_support_checked(self, codec_support: object) -> None:
+        notice = codec_compatibility_notice(codec_support)
+        self.compatibility_notice.setText(notice)
+        self.compatibility_notice.setVisible(bool(notice))

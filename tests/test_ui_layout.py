@@ -1,4 +1,6 @@
 import os
+from pathlib import Path
+import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -186,7 +188,7 @@ def test_download_cookie_error_schedules_download_retry(
     window.close()
 
 
-def test_builtin_cookie_error_schedules_internal_verification_without_external_prompt(
+def test_builtin_cookie_error_stops_retry_loop_and_marks_session_expired(
     tmp_path,
     monkeypatch,
 ) -> None:
@@ -196,11 +198,12 @@ def test_builtin_cookie_error_schedules_internal_verification_without_external_p
     settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
     window = MainWindow(settings=settings)
     scheduled = []
+    shown_retries = []
     monkeypatch.setattr(window, "_schedule_after_task", scheduled.append)
     monkeypatch.setattr(
         window,
-        "_prompt_cookie_browser",
-        lambda: (_ for _ in ()).throw(AssertionError("不应询问外部浏览器")),
+        "_show_builtin_cookie_expired_dialog",
+        shown_retries.append,
     )
 
     window._analysis_failed(
@@ -209,7 +212,62 @@ def test_builtin_cookie_error_schedules_internal_verification_without_external_p
 
     assert window.cookie_combo.currentData() == "builtin"
     assert window.progress_bar.format() == "需要浏览器 Cookie"
+    assert window._douyin_auth_state == "expired"
+    assert "已失效" in window.cookie_combo.currentText()
     assert len(scheduled) == 1
+    assert not shown_retries
+    scheduled[0]()
+    assert shown_retries == [window._analyze]
+    window.close()
+
+
+def test_builtin_cookie_is_only_marked_verified_after_ytdlp_success(tmp_path) -> None:
+    if not WEBENGINE_AVAILABLE:
+        return
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = MainWindow(settings=settings)
+    window.cookie_combo.setCurrentIndex(window.cookie_combo.findData("builtin"))
+
+    window._set_douyin_auth_state("session_ready", 12)
+    assert "待校验" in window.cookie_combo.currentText()
+    assert "等待 yt-dlp 校验" in window.auth_status_label.text()
+
+    window.url_edit.setText("https://www.douyin.com/video/123")
+    window._analysis_succeeded(
+        MediaInfo(
+            title="抖音测试视频",
+            uploader="测试作者",
+            duration=10,
+            webpage_url="https://www.douyin.com/video/123",
+            thumbnail_url=None,
+            available_heights=(1080,),
+            extractor="Douyin",
+        )
+    )
+
+    assert window._douyin_auth_state == "verified"
+    assert "验证成功" in window.cookie_combo.currentText()
+    assert "yt-dlp 已确认验证成功" in window.auth_status_label.text()
+    window.close()
+
+
+def test_douyin_restart_command_preserves_url_and_waits_for_current_process(
+    tmp_path,
+) -> None:
+    app = QApplication.instance() or QApplication([])
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = MainWindow(settings=settings)
+    window.url_edit.setText("https://www.douyin.com/video/456")
+
+    program, arguments, working_directory = window._build_douyin_restart_command()
+
+    assert Path(program) == Path(sys.executable).resolve()
+    assert "--restart-after-pid" in arguments
+    assert str(os.getpid()) in arguments
+    assert "--verify-douyin" in arguments
+    assert arguments[-2:] == ["--url", "https://www.douyin.com/video/456"]
+    assert Path(working_directory).resolve() == Path(__file__).resolve().parents[1]
     window.close()
 
 

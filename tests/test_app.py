@@ -22,3 +22,14 @@ def test_startup_arguments_do_not_read_browser_cookie_by_default() -> None:
 
     assert options.cookie_browser is None
     assert options.auto_download is False
+    assert options.restart_after_pid == 0
+    assert options.verify_douyin is False
+
+
+def test_internal_restart_arguments_are_accepted() -> None:
+    options = build_argument_parser().parse_args(
+        ["--restart-after-pid", "1234", "--verify-douyin"]
+    )
+
+    assert options.restart_after_pid == 1234
+    assert options.verify_douyin is True

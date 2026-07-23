@@ -4,11 +4,19 @@ import time
 
 from video_downloader.douyin_auth import (
     BrowserCookie,
+    codec_compatibility_notice,
     is_douyin_url,
     purge_profile_data_if_requested,
     request_profile_data_purge,
     write_netscape_cookie_file,
 )
+
+
+def test_h264_compatibility_notice_only_appears_for_unsupported_codec() -> None:
+    assert "不影响 Cookie 验证和下载" in codec_compatibility_notice("")
+    assert "不影响 Cookie 验证和下载" in codec_compatibility_notice(None)
+    assert codec_compatibility_notice("maybe") == ""
+    assert codec_compatibility_notice("probably") == ""
 
 
 def test_douyin_url_detection_does_not_accept_lookalike_hosts() -> None:

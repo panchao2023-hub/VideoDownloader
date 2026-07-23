@@ -182,6 +182,15 @@ QLabel#authStatus[state="warning"] {
     border-color: #fedf89;
 }
 
+QLabel#compatibilityNotice {
+    color: #934f00;
+    background: #fff8e8;
+    border: 1px solid #f3d28b;
+    border-radius: 9px;
+    padding: 8px 10px;
+    font-size: 12px;
+}
+
 QLineEdit, QComboBox, QSpinBox {
     min-height: 24px;
     color: #101828;
