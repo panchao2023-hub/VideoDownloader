@@ -45,7 +45,11 @@ def test_queue_lifecycle_retry_and_clear(tmp_path: Path) -> None:
     queue.release_retry(first.id)
     queue.mark_running(first.id)
     queue.mark_success(first.id, (r"C:\Downloads\one.mp4",))
-    assert queue.get(first.id) is None
+    completed = queue.get(first.id)
+    assert completed is not None
+    assert completed.status == "success"
+    assert completed.progress == 100.0
+    assert completed.output_files == (r"C:\Downloads\one.mp4",)
 
     queue.mark_running(second.id)
     queue.mark_failed(second.id, "failed")
@@ -73,3 +77,30 @@ def test_completed_tasks_from_older_queue_files_are_removed_on_load(tmp_path: Pa
     assert restored.get(task.id) is None
     assert restored.tasks == ()
     assert json.loads(storage.read_text(encoding="utf-8")) == []
+
+
+def test_queue_persists_proxy_and_emits_targeted_title_signal(tmp_path: Path) -> None:
+    storage = tmp_path / "queue.json"
+    queue = DownloadQueue(storage)
+    options = DownloadOptions(
+        url="https://example.com/video",
+        output_dir=tmp_path,
+        proxy="http://127.0.0.1:7890/",
+    )
+    task = queue.add(options, cookie_source="file", title="https://example.com/video")
+
+    full_changes: list[int] = []
+    title_changes: list[tuple[str, str]] = []
+    queue.changed.connect(lambda: full_changes.append(1))
+    queue.task_title_changed.connect(lambda tid, title: title_changes.append((tid, title)))
+
+    queue.update_title(task.id, "回填后的真实标题")
+    assert full_changes == []
+    assert title_changes == [(task.id, "回填后的真实标题")]
+
+    restored = DownloadQueue(storage)
+    reloaded = restored.get(task.id)
+    assert reloaded is not None
+    assert reloaded.title == "回填后的真实标题"
+    assert reloaded.cookie_source == "file"
+    assert reloaded.options.proxy == "http://127.0.0.1:7890"

@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 
 FRESH_BROWSER_COOKIES_MARKER = (
     "fresh cookies (not necessarily logged in) are needed"
 )
+
+
+@dataclass(frozen=True, slots=True)
+class FriendlyErrorDiagnosis:
+    title: str
+    summary: str
+    action: str | None = None
+    action_label: str = ""
 
 
 def needs_fresh_browser_cookies(message: str) -> bool:
@@ -88,3 +97,137 @@ def is_transient_download_error(message: str) -> bool:
             "network is unreachable",
         )
     )
+
+
+def diagnose_user_friendly_error(message: str) -> FriendlyErrorDiagnosis | None:
+    """Translate raw yt-dlp / OS error text into plain beginner-friendly guidance."""
+
+    normalized = message.casefold()
+
+    if any(
+        marker in normalized
+        for marker in (
+            "no space left on device",
+            "disk full",
+            "errno 28",
+            "winerror 112",
+            "not enough space on the disk",
+        )
+    ):
+        return FriendlyErrorDiagnosis(
+            title="电脑磁盘空间不足",
+            summary="当前保存文件夹所在的磁盘已满，请清理磁盘空间或更换到其他磁盘目录后再试。",
+            action="open_settings",
+            action_label="更换保存目录",
+        )
+
+    if any(
+        marker in normalized
+        for marker in (
+            "sign in to confirm",
+            "not a bot",
+            "login required",
+            "logged-in",
+            "please log in",
+            "confirm your age",
+            "age-restricted",
+            "authentication",
+            "需要登录",
+        )
+    ):
+        return FriendlyErrorDiagnosis(
+            title="该视频需要网页登录或安全验证",
+            summary=(
+                "目标网站要求完成账号登录或人机验证后才能下载该内容。"
+                "请点击下方按钮打开内置验证窗口完成扫码登录或验证后再试。"
+            ),
+            action="open_auth",
+            action_label="打开网页验证",
+        )
+
+    if any(
+        marker in normalized
+        for marker in (
+            "大会员",
+            "付费",
+            "members-only",
+            "member-only",
+            "premium",
+            "drm",
+            "widevine",
+            "playready",
+            "fairplay",
+            "not available in your country",
+            "geo-restricted",
+        )
+    ):
+        return FriendlyErrorDiagnosis(
+            title="该视频受平台会员、地区或版权加密限制",
+            summary=(
+                "该内容属于付费/会员专享、受所在地区限制，或使用了 DRM 加密保护。"
+                "若您已开通对应网站会员，可先在内置验证窗口登录账号后重试。"
+            ),
+            action="open_auth",
+            action_label="登录账号重试",
+        )
+
+    if any(
+        marker in normalized
+        for marker in (
+            "is live and cannot",
+            "live event will begin",
+            "premieres in",
+            "this live event",
+        )
+    ):
+        return FriendlyErrorDiagnosis(
+            title="暂不支持未结束的直播或预告页",
+            summary="当前链接是正在进行的直播或尚未开播的预告，请等待直播结束生成回放视频后再下载。",
+        )
+
+    if any(
+        marker in normalized
+        for marker in (
+            "video unavailable",
+            "private video",
+            "http error 404",
+            "404: not found",
+            "this video has been removed",
+            "视频不见了",
+            "已被删除",
+        )
+    ):
+        return FriendlyErrorDiagnosis(
+            title="视频不存在或已被设为私密",
+            summary="该视频可能已被作者删除、设为仅自己可见，或分享链接已失效。请先在浏览器确认原网页能否正常播放。",
+        )
+
+    if any(
+        marker in normalized
+        for marker in (
+            "timed out",
+            "timeout",
+            "winerror 10061",
+            "winerror 10060",
+            "winerror 10054",
+            "connection refused",
+            "connection reset",
+            "cannot connect to proxy",
+            "proxyerror",
+            "unable to download webpage",
+            "network is unreachable",
+            "ssl: eof",
+            "getaddrinfo failed",
+        )
+    ):
+        return FriendlyErrorDiagnosis(
+            title="网络连接失败或超时",
+            summary=(
+                "无法顺畅连接到目标视频网站。如果您正在访问海外站点（如 YouTube）"
+                "或开启了代理软件，请检查“设置 → 网络代理”是否填写正确。"
+            ),
+            action="open_settings",
+            action_label="检查网络代理",
+        )
+
+    return None

@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+from threading import Event
+
+import pytest
 
 from video_downloader import updater
+from video_downloader.network import TransferCancelledError
 from video_downloader.toolchain import CommandSpec, discover_toolchain
 from video_downloader.updater import (
     LATEST_RELEASE_API,
@@ -140,3 +144,36 @@ def test_managed_updates_keep_current_and_previous_versions(
         "yt-dlp-2026.08.15.exe",
         "yt-dlp-2026.09.01.exe",
     ]
+
+
+def test_ytdlp_update_check_honors_cancellation_before_install(tmp_path) -> None:
+    cancel_event = Event()
+    release = {
+        "tag_name": "2026.09.01",
+        "assets": [
+            {
+                "name": "SHA2-256SUMS",
+                "browser_download_url": (
+                    "https://github.com/yt-dlp/yt-dlp/releases/download/"
+                    "2026.09.01/SHA2-256SUMS"
+                ),
+            },
+            {
+                "name": "yt-dlp.exe",
+                "browser_download_url": (
+                    "https://github.com/yt-dlp/yt-dlp/releases/download/"
+                    "2026.09.01/yt-dlp.exe"
+                ),
+            },
+        ],
+    }
+
+    def cancelling_fetch(url: str, _limit: int) -> bytes:
+        if url == LATEST_RELEASE_API:
+            cancel_event.set()
+            return json.dumps(release).encode("utf-8")
+        raise AssertionError(f"Should not fetch {url} after cancellation")
+
+    with pytest.raises(TransferCancelledError):
+        perform_update_check(None, fetch=cancelling_fetch, cancel_event=cancel_event)
+    assert not (tmp_path / "updates").exists()

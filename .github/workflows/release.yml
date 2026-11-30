@@ -60,10 +60,13 @@ jobs:
           Copy-Item -LiteralPath $ffmpeg.FullName -Destination tools\ffmpeg.exe -Force
           Copy-Item -LiteralPath $ffprobe.FullName -Destination tools\ffprobe.exe -Force
           Get-Command deno.exe -ErrorAction Stop
-      - name: Run tests
+      - name: Run static checks and tests
         env:
           QT_QPA_PLATFORM: offscreen
-        run: .\.venv\Scripts\python.exe -m pytest -q
+        run: |
+          .\.venv\Scripts\python.exe -m ruff check app.py video_downloader tests
+          .\.venv\Scripts\python.exe -m mypy app.py video_downloader tests
+          .\.venv\Scripts\python.exe -m pytest -q
       - name: Verify tag matches application version
         shell: pwsh
         run: |
@@ -71,11 +74,21 @@ jobs:
           if ("v$version" -ne "${{ github.ref_name }}") {
             throw "Tag ${{ github.ref_name }} does not match application version v$version."
           }
-      - name: Build portable package
+      - name: Build portable package and generate SHA256SUMS
         shell: pwsh
-        run: .\build-portable.ps1
-      - name: Publish release asset
+        run: |
+          .\build-portable.ps1
+          $zip = Get-ChildItem -Path release -Filter "VideoDownloader-v*-win-x64.zip" | Select-Object -First 1
+          if (-not $zip) {
+            throw "Portable zip archive was not generated."
+          }
+          $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsFile = Join-Path "release" "SHA256SUMS"
+          [System.IO.File]::WriteAllText($sumsFile, "$hash  $($zip.Name)`n", [System.Text.UTF8Encoding]::new($false))
+      - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
-          files: release/VideoDownloader-v*-win-x64.zip
+          files: |
+            release/VideoDownloader-v*-win-x64.zip
+            release/SHA256SUMS
           generate_release_notes: true

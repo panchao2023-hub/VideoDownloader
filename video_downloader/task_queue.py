@@ -1,18 +1,17 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import tempfile
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, Signal
 
 from .models import DownloadOptions, OptionValidationError
-
 
 QUEUE_STATUSES = {
     "pending",
@@ -22,12 +21,12 @@ QUEUE_STATUSES = {
     "failed",
     "cancelled",
 }
-COOKIE_SOURCES = {None, "builtin", "chrome", "edge", "firefox"}
+COOKIE_SOURCES = {None, "builtin", "file", "chrome", "edge", "firefox"}
 MAX_SAVED_TASKS = 200
 
 
 def _now_text() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +44,7 @@ class QueueTask:
 
 
 def _options_to_dict(options: DownloadOptions) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "url": options.url,
         "output_dir": str(options.output_dir),
         "media_kind": options.media_kind,
@@ -62,7 +61,13 @@ def _options_to_dict(options: DownloadOptions) -> dict[str, Any]:
         "prevent_duplicates": options.prevent_duplicates,
         "playlist_start": options.playlist_start,
         "playlist_end": options.playlist_end,
+        "prefer_compatible_codec": options.prefer_compatible_codec,
     }
+    if options.playlist_items is not None:
+        data["playlist_items"] = options.playlist_items
+    if options.proxy is not None:
+        data["proxy"] = options.proxy
+    return data
 
 
 def _options_from_dict(raw: dict[str, Any]) -> DownloadOptions:
@@ -83,11 +88,18 @@ def _options_from_dict(raw: dict[str, Any]) -> DownloadOptions:
         prevent_duplicates=bool(raw.get("prevent_duplicates", True)),
         playlist_start=int(raw.get("playlist_start", 1)),
         playlist_end=raw.get("playlist_end"),
+        playlist_items=(
+            str(raw["playlist_items"]) if raw.get("playlist_items") else None
+        ),
+        prefer_compatible_codec=bool(raw.get("prefer_compatible_codec", True)),
+        proxy=str(raw["proxy"]) if raw.get("proxy") else None,
     ).validated()
 
 
 class DownloadQueue(QObject):
     changed = Signal()
+    task_progress_changed = Signal(str, object)
+    task_title_changed = Signal(str, str)
 
     def __init__(
         self,
@@ -109,6 +121,10 @@ class DownloadQueue(QObject):
             task.status in {"pending", "running", "waiting_retry"}
             for task in self._tasks
         )
+
+    @property
+    def has_waiting_retry(self) -> bool:
+        return any(task.status == "waiting_retry" for task in self._tasks)
 
     def get(self, task_id: str) -> QueueTask | None:
         return next((task for task in self._tasks if task.id == task_id), None)
@@ -161,13 +177,36 @@ class DownloadQueue(QObject):
         if not task or task.status != "running":
             return
         normalized = None if progress is None else max(0.0, min(100.0, progress))
-        self._replace(replace(task, progress=normalized), persist=False)
+        if task.progress == normalized:
+            return
+        updated = replace(task, progress=normalized)
+        self._tasks = [updated if item.id == task_id else item for item in self._tasks]
+        self.task_progress_changed.emit(task_id, normalized)
 
-    def mark_success(self, task_id: str, _output_files: tuple[str, ...]) -> None:
+    def update_title(self, task_id: str, title: str) -> None:
+        cleaned = title.strip()
+        if not cleaned:
+            return
+        task = self.get(task_id)
+        if not task or task.title == cleaned:
+            return
+        updated = replace(task, title=cleaned)
+        self._tasks = [updated if item.id == task_id else item for item in self._tasks]
+        self._save()
+        self.task_title_changed.emit(task_id, cleaned)
+
+    def mark_success(self, task_id: str, output_files: tuple[str, ...]) -> None:
         task = self.get(task_id)
         if task:
-            self._tasks = [item for item in self._tasks if item.id != task_id]
-            self._save_and_emit()
+            self._replace(
+                replace(
+                    task,
+                    status="success",
+                    progress=100.0,
+                    error="",
+                    output_files=tuple(output_files),
+                )
+            )
 
     def mark_failed(self, task_id: str, error: str) -> None:
         task = self.get(task_id)
@@ -272,6 +311,7 @@ class DownloadQueue(QObject):
                 "created_at": task.created_at,
             }
             for task in self._tasks
+            if task.status != "success"
         ]
         descriptor, raw_temp = tempfile.mkstemp(
             prefix="queue-",

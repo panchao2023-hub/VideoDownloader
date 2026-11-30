@@ -7,11 +7,18 @@ import time
 
 from PySide6.QtCore import QCoreApplication, Qt, QTimer
 from PySide6.QtGui import QFont, QIcon
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
-from video_downloader.app_paths import asset_path
 from video_downloader import __version__
+from video_downloader.app_paths import (
+    asset_path,
+    is_running_from_unextracted_archive,
+)
 from video_downloader.main_window import MainWindow
+from video_downloader.settings_store import (
+    SETTINGS_APPLICATION,
+    SETTINGS_ORGANIZATION,
+)
 from video_downloader.styles import APP_STYLE
 
 
@@ -79,6 +86,18 @@ def wait_for_process_exit(pid: int, timeout_ms: int = 20_000) -> None:
         time.sleep(0.05)
 
 
+def bind_auto_download(window: MainWindow) -> None:
+    """Trigger download once after the initial startup analysis succeeds."""
+
+    def _trigger_once(_info: object) -> None:
+        QTimer.singleShot(0, window._download)
+
+    window.analysis_runner.analysis_succeeded.connect(
+        _trigger_once,
+        Qt.ConnectionType.SingleShotConnection,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     options, qt_args = build_argument_parser().parse_known_args(raw_args)
@@ -87,13 +106,25 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication([sys.argv[0], *qt_args])
     # Keep the internal application name ASCII-safe for Qt WebEngine data paths.
     # The user-facing window title remains Chinese.
-    app.setApplicationName("VideoDownloader")
+    app.setApplicationName(SETTINGS_APPLICATION)
     app.setApplicationVersion(__version__)
-    app.setOrganizationName("LocalVideoTools")
+    app.setOrganizationName(SETTINGS_ORGANIZATION)
     app.setStyle("Fusion")
-    app.setFont(QFont("Microsoft YaHei UI", 10))
+    default_font = QFont("Microsoft YaHei UI", 10)
+    default_font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    app.setFont(default_font)
     app.setWindowIcon(QIcon(str(asset_path("app-icon.ico"))))
     app.setStyleSheet(APP_STYLE)
+
+    if is_running_from_unextracted_archive():
+        QMessageBox.warning(
+            None,
+            "请先完整解压后再运行",
+            "检测到您可能直接在压缩包窗口内双击打开了软件，或缺少必要的运行目录。\n\n"
+            "请先将整个 VideoDownloader 压缩包完整解压到桌面或普通文件夹后，"
+            "再双击里面的 VideoDownloader.exe 启动。",
+        )
+        return 1
 
     window = MainWindow()
     if options.url:
@@ -102,10 +133,10 @@ def main(argv: list[str] | None = None) -> int:
         cookie_index = window.cookie_combo.findData(options.cookie_browser)
         if cookie_index >= 0:
             window.cookie_combo.setCurrentIndex(cookie_index)
+    if options.auto_download or options.verify_douyin:
+        window.suppress_startup_queue_prompt()
     if options.auto_download:
-        window.runner.analysis_succeeded.connect(
-            lambda _info: QTimer.singleShot(0, window._download)
-        )
+        bind_auto_download(window)
     window.show()
     if options.verify_douyin:
         QTimer.singleShot(250, window._open_douyin_auth)

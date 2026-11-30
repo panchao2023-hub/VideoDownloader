@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from dataclasses import replace
 from pathlib import Path
-import subprocess
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
@@ -12,6 +12,9 @@ from .models import AnalysisRequest, DownloadOptions, MediaInfo
 from .options import build_analysis_args, build_download_args
 from .parsers import ProgressUpdate, parse_media_info, parse_structured_line
 from .toolchain import Toolchain
+
+MAX_ANALYSIS_OUTPUT_BYTES = 50 * 1024 * 1024
+MAX_LINE_BUFFER_BYTES = 2 * 1024 * 1024
 
 
 class YtDlpRunner(QObject):
@@ -23,6 +26,8 @@ class YtDlpRunner(QObject):
 
     progress_changed = Signal(object)
     postprocessing = Signal()
+    title_resolved = Signal(str)
+    episode_changed = Signal(int, object)
     output_file = Signal(str)
     download_warning = Signal(str)
     download_skipped = Signal(str)
@@ -129,14 +134,23 @@ class YtDlpRunner(QObject):
         self.process.start()
 
     def _read_stdout(self) -> None:
-        chunk = bytes(self.process.readAllStandardOutput())
+        chunk = bytes(self.process.readAllStandardOutput().data())
         if self._mode == "analysis":
+            if len(self._analysis_output) + len(chunk) > MAX_ANALYSIS_OUTPUT_BYTES:
+                self._analysis_output.clear()
+                self.process.kill()
+                if not self._finalized:
+                    self.analysis_failed.emit(
+                        "视频元数据体积超过安全限制（50 MB），已中止解析。"
+                    )
+                    self._finish()
+                return
             self._analysis_output.extend(chunk)
             return
         self._feed_lines(self._stdout_buffer, chunk, is_error=False)
 
     def _read_stderr(self) -> None:
-        chunk = bytes(self.process.readAllStandardError())
+        chunk = bytes(self.process.readAllStandardError().data())
         self._feed_lines(self._stderr_buffer, chunk, is_error=True)
 
     def _feed_lines(self, buffer: bytearray, chunk: bytes, *, is_error: bool) -> None:
@@ -144,6 +158,13 @@ class YtDlpRunner(QObject):
         while True:
             newline = buffer.find(b"\n")
             if newline < 0:
+                if len(buffer) > MAX_LINE_BUFFER_BYTES:
+                    raw = bytes(buffer)
+                    buffer.clear()
+                    self._handle_line(
+                        raw.decode("utf-8", errors="replace").rstrip("\r"),
+                        is_error,
+                    )
                 break
             raw = bytes(buffer[:newline])
             del buffer[: newline + 1]
@@ -188,6 +209,13 @@ class YtDlpRunner(QObject):
             self.progress_changed.emit(parsed.value)
         elif parsed and parsed.kind == "postprocess":
             self.postprocessing.emit()
+        elif parsed and parsed.kind == "title" and isinstance(parsed.value, str):
+            cleaned_title = parsed.value.strip()
+            if cleaned_title:
+                self.title_resolved.emit(cleaned_title)
+        elif parsed and parsed.kind == "episode":
+            if isinstance(parsed.value, tuple) and len(parsed.value) == 2:
+                self.episode_changed.emit(parsed.value[0], parsed.value[1])
         elif parsed and parsed.kind == "file" and isinstance(parsed.value, str):
             self._output_files.append(parsed.value)
             self.output_file.emit(parsed.value)
@@ -325,7 +353,7 @@ class YtDlpRunner(QObject):
     def _launch_windows_tree_kill(process_id: int) -> bool:
         if os.name != "nt" or process_id <= 0:
             return False
-        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+        taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "taskkill.exe"
         if not taskkill.is_file():
             return False
         try:

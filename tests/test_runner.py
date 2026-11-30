@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -6,9 +7,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QProcess
 
 from video_downloader.models import DownloadOptions
+from video_downloader.options import TITLE_PREFIX
 from video_downloader.runner import YtDlpRunner
 from video_downloader.toolchain import CommandSpec, Toolchain
-
 
 EMPTY_TOOLCHAIN = Toolchain(yt_dlp=None, ffmpeg=None, ffprobe=None, deno=None)
 TEST_TOOLCHAIN = Toolchain(
@@ -120,3 +121,17 @@ def test_download_archive_skip_is_not_reported_as_failure(tmp_path) -> None:
 
     assert skipped and "已跳过" in skipped[0]
     assert not failures
+
+
+def test_runner_emits_resolved_title_without_polluting_logs() -> None:
+    runner = RecordingRunner()
+    titles: list[str] = []
+    logs: list[str] = []
+    runner.title_resolved.connect(titles.append)
+    runner.log_line.connect(logs.append)
+
+    runner._handle_line(TITLE_PREFIX + json.dumps("  解析出的视频标题  "), is_error=False)
+    runner._handle_line(TITLE_PREFIX + json.dumps("   "), is_error=False)
+
+    assert titles == ["解析出的视频标题"]
+    assert logs == []

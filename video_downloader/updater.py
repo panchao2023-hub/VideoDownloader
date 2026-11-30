@@ -1,25 +1,25 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import contextlib
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import tempfile
-from threading import Thread
-from typing import Callable
-from urllib.request import Request, urlopen
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event, Lock, Thread
 
 from PySide6.QtCore import QObject, Signal
 
 from .app_paths import managed_updates_dir
+from .network import TransferCancelledError, fetch_url_bytes
 from .toolchain import CommandSpec
 
-
 LATEST_RELEASE_API = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
-USER_AGENT = "VideoDownloader/1.0 (+https://github.com/yt-dlp/yt-dlp)"
+USER_AGENT = "VideoDownloader/1.1 (+https://github.com/yt-dlp/yt-dlp)"
 MAX_METADATA_BYTES = 2 * 1024 * 1024
 MAX_EXECUTABLE_BYTES = 100 * 1024 * 1024
 MANIFEST_NAME = "yt-dlp-current.json"
@@ -66,23 +66,34 @@ def _asset_url(release: dict, name: str) -> str:
     raise ValueError(f"官方发布中缺少 {name}。")
 
 
-def _fetch_bytes(url: str, limit: int) -> bytes:
-    request = Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": USER_AGENT,
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
-    with urlopen(request, timeout=25) as response:
-        final_url = response.geturl()
-        if not final_url.lower().startswith("https://"):
-            raise ValueError("更新下载被重定向到了非 HTTPS 地址。")
-        payload = response.read(limit + 1)
-    if len(payload) > limit:
-        raise ValueError("更新文件大小超过安全限制。")
-    return payload
+def _fetch_bytes(
+    url: str,
+    limit: int,
+    *,
+    proxy: str | None = None,
+    cancel_event: Event | None = None,
+) -> bytes:
+    try:
+        return fetch_url_bytes(
+            url,
+            limit,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": USER_AGENT,
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            proxy=proxy,
+            timeout=25,
+            require_https=True,
+            cancel_event=cancel_event,
+        )
+    except ValueError as exc:
+        message = str(exc)
+        if "响应数据大小超过安全限制" in message:
+            raise ValueError("更新文件大小超过安全限制。") from exc
+        if "非 HTTPS" in message:
+            raise ValueError("更新下载被重定向到了非 HTTPS 地址。") from exc
+        raise
 
 
 def _command_version(command: CommandSpec | None) -> str:
@@ -92,15 +103,15 @@ def _command_version(command: CommandSpec | None) -> str:
     completed = subprocess.run(
         [str(command.program), *command.prefix_args, "--version"],
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         timeout=20,
         check=False,
         creationflags=creation_flags,
     )
     if completed.returncode != 0:
         return ""
-    return completed.stdout.decode("utf-8", errors="replace").strip().splitlines()[0]
+    lines = completed.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    return lines[0] if lines else ""
 
 
 def _current_managed_filename(update_dir: Path) -> str | None:
@@ -126,7 +137,6 @@ def _cleanup_old_updates(update_dir: Path, keep_names: set[str]) -> None:
                 continue
             candidate.unlink(missing_ok=True)
         except OSError:
-            # An executable may still be in use; retry naturally after a future update.
             continue
 
 
@@ -149,6 +159,8 @@ def install_verified_update(version: str, payload: bytes, expected_sha256: str) 
         dir=update_dir,
     )
     temp_path = Path(raw_temp_path)
+    manifest_path = update_dir / MANIFEST_NAME
+    manifest_temp = update_dir / f"{MANIFEST_NAME}.tmp"
     try:
         with os.fdopen(descriptor, "wb") as output:
             output.write(payload)
@@ -162,8 +174,6 @@ def install_verified_update(version: str, payload: bytes, expected_sha256: str) 
             "sha256": actual_sha256,
             "source": "https://github.com/yt-dlp/yt-dlp/releases/latest",
         }
-        manifest_path = update_dir / MANIFEST_NAME
-        manifest_temp = update_dir / f"{MANIFEST_NAME}.tmp"
         manifest_temp.write_text(
             json.dumps(manifest, ensure_ascii=True, indent=2),
             encoding="utf-8",
@@ -175,16 +185,31 @@ def install_verified_update(version: str, payload: bytes, expected_sha256: str) 
         _cleanup_old_updates(update_dir, keep_names)
     except BaseException:
         temp_path.unlink(missing_ok=True)
+        manifest_temp.unlink(missing_ok=True)
         raise
     return destination
 
 
 def perform_update_check(
     command: CommandSpec | None,
-    fetch: Callable[[str, int], bytes] = _fetch_bytes,
+    fetch: Callable[[str, int], bytes] | None = None,
+    *,
+    proxy: str | None = None,
+    cancel_event: Event | None = None,
 ) -> UpdateResult:
+    fetch_fn = fetch or (
+        lambda url, limit: _fetch_bytes(
+            url,
+            limit,
+            proxy=proxy,
+            cancel_event=cancel_event,
+        )
+    )
+    if cancel_event and cancel_event.is_set():
+        raise TransferCancelledError("已取消更新检查。")
+
     current_version = _command_version(command)
-    release_payload = fetch(LATEST_RELEASE_API, MAX_METADATA_BYTES)
+    release_payload = fetch_fn(LATEST_RELEASE_API, MAX_METADATA_BYTES)
     release = json.loads(release_payload.decode("utf-8"))
     latest_version = str(release.get("tag_name") or "").lstrip("v")
     if not latest_version:
@@ -197,11 +222,16 @@ def perform_update_check(
             message=f"当前 yt-dlp {current_version or latest_version} 已是最新版本。",
         )
 
+    if cancel_event and cancel_event.is_set():
+        raise TransferCancelledError("已取消更新检查。")
+
     checksum_url = _asset_url(release, "SHA2-256SUMS")
     executable_url = _asset_url(release, "yt-dlp.exe")
-    checksum_text = fetch(checksum_url, MAX_METADATA_BYTES).decode("utf-8")
+    checksum_text = fetch_fn(checksum_url, MAX_METADATA_BYTES).decode("utf-8")
     expected_sha256 = parse_sha256(checksum_text)
-    executable = fetch(executable_url, MAX_EXECUTABLE_BYTES)
+    executable = fetch_fn(executable_url, MAX_EXECUTABLE_BYTES)
+    if cancel_event and cancel_event.is_set():
+        raise TransferCancelledError("已取消更新安装。")
     installed_path = install_verified_update(
         latest_version,
         executable,
@@ -222,28 +252,54 @@ class YtDlpUpdater(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        self._lock = Lock()
         self._running = False
+        self._cancel_event: Event | None = None
 
     @property
     def running(self) -> bool:
-        return self._running
+        with self._lock:
+            return self._running
 
-    def check(self, command: CommandSpec | None) -> bool:
-        if self._running:
-            return False
-        self._running = True
+    def cancel(self) -> None:
+        with self._lock:
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+
+    def check(self, command: CommandSpec | None, *, proxy: str | None = None) -> bool:
+        with self._lock:
+            if self._running:
+                return False
+            self._running = True
+            cancel_event = Event()
+            self._cancel_event = cancel_event
         self.started.emit()
-        Thread(target=self._run, args=(command,), daemon=True).start()
+        Thread(
+            target=self._run,
+            args=(command, proxy, cancel_event),
+            daemon=True,
+        ).start()
         return True
 
-    def _run(self, command: CommandSpec | None) -> None:
+    def _run(
+        self,
+        command: CommandSpec | None,
+        proxy: str | None,
+        cancel_event: Event,
+    ) -> None:
         try:
-            result = perform_update_check(command)
-        except Exception as exc:  # network and update errors are reported to the UI
+            result = perform_update_check(
+                command,
+                proxy=proxy,
+                cancel_event=cancel_event,
+            )
+        except TransferCancelledError as exc:
+            result = UpdateResult(status="cancelled", message=str(exc))
+        except Exception as exc:
             result = UpdateResult(status="error", message=str(exc))
-        self._running = False
-        try:
+        with self._lock:
+            self._running = False
+            if self._cancel_event is cancel_event:
+                self._cancel_event = None
+        with contextlib.suppress(RuntimeError):
             self.finished.emit(result)
-        except RuntimeError:
-            # The application may have closed while the network request was running.
-            pass

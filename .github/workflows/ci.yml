@@ -19,7 +19,11 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt
-      - name: Run tests
+      - name: Run Ruff lint check
+        run: python -m ruff check app.py video_downloader tests
+      - name: Run Mypy type check
+        run: python -m mypy app.py video_downloader tests
+      - name: Run unit tests
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest -q

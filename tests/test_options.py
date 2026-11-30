@@ -1,14 +1,16 @@
 from pathlib import Path
 
+from video_downloader.app_paths import download_archive_path
 from video_downloader.models import AnalysisRequest, DownloadOptions
 from video_downloader.options import (
+    EPISODE_PREFIX,
     FILE_PREFIX,
     PROGRESS_PREFIX,
+    TITLE_PREFIX,
     build_analysis_args,
     build_download_args,
 )
 from video_downloader.toolchain import Toolchain
-
 
 EMPTY_TOOLCHAIN = Toolchain(yt_dlp=None, ffmpeg=None, ffprobe=None, deno=None)
 
@@ -197,13 +199,35 @@ def test_advanced_options_map_to_safe_ytdlp_arguments(tmp_path: Path) -> None:
 
     assert "%(uploader|未知作者)s" in value_after(args, "-o")
     assert value_after(args, "--limit-rate") == "5M"
-    assert value_after(args, "--download-archive") == str(
-        tmp_path.resolve() / ".download-archive.txt"
-    )
+    assert value_after(args, "--download-archive") == str(download_archive_path())
+    assert str(tmp_path.resolve() / ".download-archive.txt") not in args
     assert value_after(args, "--playlist-start") == "3"
     assert value_after(args, "--playlist-end") == "8"
     assert "--embed-thumbnail" in args
     assert "--embed-metadata" in args
+    assert value_after(args, "-S") == "vcodec:h264,res,acodec:m4a"
+    assert any(EPISODE_PREFIX in value for value in args)
+
+
+def test_playlist_items_and_compatible_codec_toggle(tmp_path: Path) -> None:
+    custom_archive = tmp_path / "app-archive.txt"
+    args = build_download_args(
+        DownloadOptions(
+            url="https://example.com/playlist",
+            output_dir=tmp_path,
+            playlist=True,
+            playlist_items="1,3,5-7",
+            prefer_compatible_codec=False,
+            archive_file=custom_archive,
+        ),
+        EMPTY_TOOLCHAIN,
+    )
+    assert value_after(args, "--playlist-items") == "1,3,5-7"
+    assert "--playlist-start" not in args
+    assert "--playlist-end" not in args
+    assert value_after(args, "--download-archive") == str(custom_archive.resolve())
+    assert "-S" not in args
+    assert value_after(args, "--merge-output-format") == "mp4"
 
 
 def test_playlist_range_is_not_sent_for_single_video(tmp_path: Path) -> None:
@@ -222,3 +246,32 @@ def test_playlist_range_is_not_sent_for_single_video(tmp_path: Path) -> None:
     assert "--playlist-start" not in args
     assert "--playlist-end" not in args
     assert "--download-archive" not in args
+
+
+def test_proxy_and_title_template_are_forwarded_to_ytdlp(tmp_path: Path) -> None:
+    no_proxy_args = build_analysis_args(
+        AnalysisRequest(url="https://example.com/v"),
+        EMPTY_TOOLCHAIN,
+    )
+    assert "--proxy" not in no_proxy_args
+
+    direct_args = build_analysis_args(
+        AnalysisRequest(url="https://example.com/v", proxy="direct"),
+        EMPTY_TOOLCHAIN,
+    )
+    assert value_after(direct_args, "--proxy") == ""
+
+    socks_download = build_download_args(
+        DownloadOptions(
+            url="https://example.com/v",
+            output_dir=tmp_path,
+            output_format="auto",
+            quality_height=720,
+            proxy="socks5h://127.0.0.1:1080/",
+        ),
+        EMPTY_TOOLCHAIN,
+    )
+    assert value_after(socks_download, "--proxy") == "socks5h://127.0.0.1:1080"
+    assert any(TITLE_PREFIX in value for value in socks_download)
+    # Without FFmpeg, 'auto' format uses pre-merged single-file selector
+    assert value_after(socks_download, "-f") == "b[height<=720]/b"

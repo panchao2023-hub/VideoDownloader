@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 
 from video_downloader.history import HistoryStore
 
@@ -68,7 +69,7 @@ def test_existing_superseded_failures_are_cleaned_on_startup(tmp_path) -> None:
     database = tmp_path / "history.sqlite3"
     HistoryStore(database)
     url = "https://example.com/video/existing"
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         values = (url, "旧记录", str(tmp_path), "[]", "video", "mp4", "")
         connection.execute(
             """
@@ -91,3 +92,57 @@ def test_existing_superseded_failures_are_cleaned_on_startup(tmp_path) -> None:
 
     restored = HistoryStore(database)
     assert [entry.status for entry in restored.list()] == ["success"]
+
+
+def test_latest_output_files_returns_most_recent_nonempty_success(tmp_path) -> None:
+    store = HistoryStore(tmp_path / "history.sqlite3")
+    url = "https://example.com/video/reused"
+    assert store.latest_output_files(url) == ()
+
+    first_file = str(tmp_path / "first.mp4")
+    second_file = str(tmp_path / "second.mp4")
+    store.add(
+        url=url,
+        title="第一次保存",
+        status="success",
+        output_dir=tmp_path,
+        output_files=(first_file,),
+    )
+    store.add(
+        url=url,
+        title="第二次保存",
+        status="success",
+        output_dir=tmp_path,
+        output_files=(second_file,),
+    )
+    store.add(
+        url=url,
+        title="空文件记录",
+        status="success",
+        output_dir=tmp_path,
+        output_files=(),
+    )
+
+    assert store.latest_output_files(url) == (second_file,)
+
+
+def test_history_search_escapes_sqlite_like_wildcards(tmp_path) -> None:
+    store = HistoryStore(tmp_path / "history.sqlite3")
+    store.add(
+        url="https://example.com/v1",
+        title="100%_真实匹配",
+        status="success",
+        output_dir=tmp_path,
+    )
+    store.add(
+        url="https://example.com/v2",
+        title="1000X误匹配候选",
+        status="success",
+        output_dir=tmp_path,
+    )
+
+    percent_results = store.list("100%")
+    assert [entry.title for entry in percent_results] == ["100%_真实匹配"]
+
+    underscore_results = store.list("%_真实")
+    assert [entry.title for entry in underscore_results] == ["100%_真实匹配"]
