@@ -70,7 +70,9 @@ def test_missing_dependencies_reports_exact_missing_components(tmp_path: Path) -
 
 def test_verified_ffmpeg_and_deno_install_and_toolchain_discovery(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("video_downloader.toolchain._from_path", lambda _name: None)
     ffmpeg_bytes = b"MZ-static-ffmpeg-binary"
     ffprobe_bytes = b"MZ-static-ffprobe-binary"
     deno_bytes = b"MZ-deno-runtime-binary"
